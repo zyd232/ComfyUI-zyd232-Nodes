@@ -153,6 +153,8 @@ When you finish a generation, you can **lock** the result so it is stored inside
 - While locked, the **Clear** button is disabled so the locked result cannot be accidentally wiped; unlock first to clear.
 - Locking an empty result is allowed (it simply locks an empty output).
 - Unlocking changes the node's inputs, which invalidates ComfyUI's cache and forces the node to re-run the LLM on the next execution.
+- The locked result is saved together with the workflow: after closing and reopening the workflow, refreshing the page, or someone loading a workflow you shared, the Streaming Text panel shows the locked content **right away** (no button click needed). Workflows saved by older versions also show their existing locked result.
+- Unlocking clears the locked copy stored in the workflow (the text already on screen stays until the next generation), so re-run before saving the workflow again.
 
 ### Auto-lock
 
@@ -162,19 +164,14 @@ The **auto_lock** toggle (a boolean button on the node, default **off**) automat
 - If the result is already locked, auto-lock does nothing.
 - The `auto_lock` setting is saved with your config presets, so it persists across nodes and workflows.
 
-#### Metadata persistence
+#### Generated images / videos also carry the locked text
 
-When `auto_lock` is enabled, the locked result is written not only into the hidden widgets on the frontend canvas, but also into **two places** during the backend execution phase (before `execute()` returns):
+When `auto_lock` is enabled, the locked result is also written into the workflow information saved with the generated image / video during generation, so:
 
-1. **The execution prompt** (`cls.hidden.prompt`, the same mutable reference returned by `dynprompt.get_original_prompt()`) — this node's `use_locked` / `locked_text` / `locked_reasoning` values.
-2. **The frontend canvas workflow** (`cls.hidden.extra_pnginfo["workflow"]`) — this node's `widgets_values` / `widgets_values_named` values.
+- **Re-running that workflow** makes the LLM node return the locked text directly, without calling the LLM service again.
+- **Dragging the generated image / video back into ComfyUI** loads the workflow with the Streaming Text panel already showing the **locked state** (🔒) and the locked text.
 
-This means: when the LLM-generated text is consumed by downstream nodes (e.g. text-to-image / text-to-video) that embed the workflow JSON into the **metadata** of the generated image / video, both the embedded `prompt` and `workflow` will **include the LLM's locked generated text**.
-
-- **Re-running the workflow** reads the `prompt`, so the LLM node returns the locked text directly without calling the LLM service again.
-- **Dragging the image / video back into ComfyUI** loads the `workflow`, so the Streaming Text panel correctly shows the **locked state** (🔒) and the locked text.
-
-> Because ComfyUI keeps `prompt` (backend execution) and `workflow` (frontend canvas) as two independent representations, and the frontend prefers `workflow` when loading a dragged-in file, both must be updated to guarantee correct locked-state display on both the "re-run" and "drag-in reload" paths.
+> In other words, the locked content is preserved whether you share the workflow file or the rendered image / video.
 
 ---
 

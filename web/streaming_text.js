@@ -35,7 +35,6 @@ function getState(node) {
             reasoning: "",        // accumulated reasoning text
             showReasoning: true,  // whether to render the reasoning block
             autoScroll: true,     // whether to keep scrolled to the bottom
-            collapsed: false,     // whether the panel is collapsed
             streaming: false,     // whether a generation is in progress
             lastDone: false,      // whether the last generation finished
             error: "",            // error description when the last generation failed
@@ -45,17 +44,45 @@ function getState(node) {
             statusEl: null,       // the status element
             lockBtn: null,        // the lock/unlock title-bar button
             clearBtn: null,       // the clear title-bar button
+            // --- Render bookkeeping (incremental, frame-coalesced painting) ---
+            contentTextNode: null,     // live Text node for the output block
+            reasoningTextNode: null,   // live Text node for the reasoning block
+            renderedSig: "",           // panel structure currently in the DOM
+            renderedContentLen: 0,     // chars of content already in the DOM
+            renderedReasoningLen: 0,   // chars of reasoning already in the DOM
+            renderScheduled: false,    // a rAF-coalesced render is already queued
         };
     }
     return node.__zyd232Stream;
 }
 
-// ============ Locked-result widget helpers ============
-// The locked result is persisted in three hidden widgets (use_locked,
-// locked_text, locked_reasoning) declared in the backend schema. ComfyUI
-// serializes their values into the workflow JSON and passes them to execute(),
-// so a locked result survives save/load/share and lets the backend skip the LLM
-// call on re-run. These helpers read/write those widgets on the node.
+// ============ Locked-result persistence ============
+//
+// The locked result lives in the WORKFLOW JSON — never in an external file, the
+// browser localStorage or the server's userdata directory. Two places are
+// involved, with clearly separated roles:
+//
+//   1. AUTHORITY — `node.properties.zyd232Lock = { v, locked, text, reasoning }`.
+//      `properties` is a first-class field of every node in the workflow JSON (a
+//      sibling of `widgets_values`), so it survives save/load, workflow tabs,
+//      copy/paste, PNG metadata and subgraph definitions. It is NAME-KEYED, and
+//      that is the whole point: `widgets_values` is a positional array — ComfyUI
+//      documents it as "the workflow JSON stores widget values by their relative
+//      position index, not by ID" (comfy_api/latest/_io.py) — so any change of
+//      the widget set (schema edit, `control_after_generate`, JS-added buttons,
+//      autogrow inputs) shifts every index and silently corrupts positional
+//      reads. The panel therefore always reads the lock from here.
+//
+//   2. TRANSPORT — the three hidden inputs declared in the backend schema
+//      (use_locked / locked_text / locked_reasoning). ComfyUI builds the API
+//      prompt from the widget objects BY NAME, so mirroring the authority copy
+//      into those widgets (syncLockWidgets) is all `execute()` needs. Nothing in
+//      this path depends on array indices or widget order.
+//
+// Workflows saved by older versions (lock only inside `widgets_values`) are
+// migrated once into the authority copy by resyncLockFromProperties().
+const LOCK_PROP = "zyd232Lock";
+const LOCK_PROP_VERSION = 1;
 
 function getLockWidgets(node) {
     const find = (name) => node.widgets ? node.widgets.find(w => w.name === name) : null;
@@ -66,19 +93,61 @@ function getLockWidgets(node) {
     };
 }
 
+// Read the authority copy out of the node properties. `present` separates "no
+// lock record at all" (fresh node / legacy workflow) from "record says unlocked".
+function readLock(node) {
+    const raw = node && node.properties ? node.properties[LOCK_PROP] : null;
+    if (!raw || typeof raw !== "object") {
+        return { present: false, locked: false, text: "", reasoning: "" };
+    }
+    return {
+        present: true,
+        locked: !!raw.locked,
+        text: typeof raw.text === "string" ? raw.text : "",
+        reasoning: typeof raw.reasoning === "string" ? raw.reasoning : "",
+    };
+}
+
+// Whether the node's result is locked. The authority copy wins; the widget is
+// only consulted for legacy workflows that have no properties record yet.
 function isNodeLocked(node) {
+    const lock = readLock(node);
+    if (lock.present) return lock.locked;
     const w = getLockWidgets(node);
     return !!(w.useLocked && w.useLocked.value);
 }
 
-function setNodeLocked(node, locked, text, reasoning) {
+// Mirror a lock value into the three transport widgets (looked up BY NAME).
+function syncLockWidgets(node, locked, text, reasoning) {
     const w = getLockWidgets(node);
     if (w.useLocked) w.useLocked.value = !!locked;
     if (w.lockedText) w.lockedText.value = text ?? "";
     if (w.lockedReasoning) w.lockedReasoning.value = reasoning ?? "";
-    // Mark the node dirty so ComfyUI persists the widget values into the
-    // workflow JSON on save.
+}
+
+// Write the authority copy (node.properties) and mirror it into the transport
+// widgets. Marking the node dirty makes ComfyUI persist both into the workflow
+// JSON on save.
+function writeLock(node, locked, text, reasoning) {
+    if (!node.properties) node.properties = {};
+    node.properties[LOCK_PROP] = {
+        v: LOCK_PROP_VERSION,
+        locked: !!locked,
+        text: text ?? "",
+        reasoning: reasoning ?? "",
+    };
+    syncLockWidgets(node, locked, text, reasoning);
     if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
+}
+
+// Reflect the current lock state onto the panel's title-bar buttons.
+function updateLockUi(node) {
+    const st = getState(node);
+    if (st.lockBtn) {
+        st.lockBtn.textContent = st.locked ? "🔒" : "🔓";
+        st.lockBtn.title = st.locked ? $tSync("tooltip.unlock") : $tSync("tooltip.lock");
+    }
+    if (st.updateClearButton) st.updateClearButton();
 }
 
 // Whether the node's "auto_lock" toggle is enabled. When enabled, the panel
@@ -88,31 +157,25 @@ function isAutoLockEnabled(node) {
     return !!(w && w.value);
 }
 
-// Lock the current result: persist content/reasoning into the hidden locked_*
-// widgets and update the panel UI (button icon, Clear availability). Shared by
-// the manual 🔒 button and the auto_lock feature.
+// Lock the current result: persist content/reasoning into the workflow (authority
+// copy + transport widgets) and update the panel UI. Shared by the manual 🔒
+// button and the auto_lock feature.
 function lockResult(node) {
     const st = getState(node);
     st.locked = true;
-    setNodeLocked(node, true, st.content, st.reasoning);
-    if (st.lockBtn) {
-        st.lockBtn.textContent = "🔒";
-        st.lockBtn.title = $tSync("tooltip.unlock");
-    }
-    if (st.updateClearButton) st.updateClearButton();
+    writeLock(node, true, st.content, st.reasoning);
+    updateLockUi(node);
     renderText(node);
 }
 
-// Unlock the current result: clear the locked state so the node re-runs the LLM.
+// Unlock the current result: clear the stored lock copy so the node re-runs the
+// LLM. The text already on screen is intentionally kept (it stays in st.content)
+// until the next generation replaces it.
 function unlockResult(node) {
     const st = getState(node);
     st.locked = false;
-    setNodeLocked(node, false, "", "");
-    if (st.lockBtn) {
-        st.lockBtn.textContent = "🔓";
-        st.lockBtn.title = $tSync("tooltip.lock");
-    }
-    if (st.updateClearButton) st.updateClearButton();
+    writeLock(node, false, "", "");
+    updateLockUi(node);
     renderText(node);
 }
 
@@ -147,7 +210,18 @@ function createPanel(node) {
         // frontend's configured font (and theme) instead of a hardcoded one.
         fontFamily: "var(--font-family)",
         whiteSpace: "pre-wrap",
-        wordBreak: "break-word",
+        // `word-break: break-word` makes the engine consider a break between
+        // every pair of characters, which is expensive to lay out for long
+        // streaming text. `overflow-wrap: break-word` only breaks words that
+        // would overflow and gives the same visual result here.
+        wordBreak: "normal",
+        overflowWrap: "break-word",
+        // Contain layout/style so that appending streamed text does not
+        // invalidate the layout of the rest of the document. Nodes 2.0 renders
+        // every node as real DOM, so a document-wide re-layout is very costly.
+        // (Paint containment is deliberately not used: it can clip the native
+        // scrollbar of this scroll container.)
+        contain: "layout style",
         lineHeight: "1.4",
         color: "#e0e0e0",
         // Cross-browser scrollbar styling. The floating window is scaled with
@@ -217,9 +291,13 @@ function createPanel(node) {
         // the main graph (or another subgraph) hides windows whose parent is
         // inside a subgraph.
         followGraph: true,
-        onCollapse: (collapsed) => {
-            st.collapsed = collapsed;
-        },
+        // Painting no longer depends on these notifications (renderText() always
+        // paints — see its comment). They are kept so the panel content is
+        // refreshed right after a collapse/visibility change settles.
+        onCollapse: () => { renderText(node); },
+        // Called when the panel is shown/hidden because the displayed graph
+        // changed (node lives in another workflow tab / inside a subgraph).
+        onVisibility: () => { renderText(node); },
     });
 
     // Add the Streaming-Text-specific title-bar buttons.
@@ -293,162 +371,261 @@ function createPanel(node) {
     st.textEl = textEl;
     st.statusEl = statusEl;
 
-    // Initialize the locked state from the persisted hidden widgets. This covers
-    // the case where the panel is created after a workflow with a locked result
-    // has already been loaded (the widgets already hold the locked values).
-    syncLockedState(node);
+    // --- Auto-scroll bookkeeping ---
+    // Previously every chunk did `scrollTop = scrollHeight`, i.e. a DOM read
+    // right after a DOM write, which forces a synchronous layout of the whole
+    // document (very expensive with Nodes 2.0's DOM-rendered nodes). The pin is
+    // now maintained from real user intent instead: scrolling up unpins,
+    // scrolling back to the bottom re-pins. The geometry read therefore only
+    // happens on genuine user scrolls, never per chunk.
+    textEl.addEventListener("wheel", (e) => {
+        if (e.deltaY < 0) st.autoScroll = false;
+    }, { passive: true });
+    textEl.addEventListener("scroll", () => {
+        if (st.autoScroll || !st.textEl) return;
+        const el = st.textEl;
+        if (el.scrollTop + el.clientHeight >= el.scrollHeight - 4) st.autoScroll = true;
+    }, { passive: true });
+
+    // Initialize the locked state from the workflow (node.properties authority
+    // copy, with a legacy-widget fallback). Covers the case where the panel is
+    // created after a workflow with a locked result has already been loaded.
+    resyncLockFromProperties(node);
 
     return win;
 }
 
 // ============ Locked-state sync ============
 
-// Reflect the persisted hidden-widget state onto the panel UI (button icon,
-// Clear-button availability, and the displayed content). Called on panel
-// creation and on workflow load (onConfigure).
+// Reflect the persisted lock onto the panel UI (button icon, Clear-button
+// availability, and the displayed content). Called on panel creation and on
+// workflow load.
 function syncLockedState(node) {
     const st = getState(node);
-    const locked = isNodeLocked(node);
-    st.locked = locked;
+    const lock = readLock(node);
+    st.locked = lock.present ? lock.locked : isNodeLocked(node);
+    updateLockUi(node);
 
-    if (st.lockBtn) {
-        // The icon reflects the CURRENT lock state: 🔒 when locked, 🔓 when
-        // unlocked.
-        st.lockBtn.textContent = locked ? "🔒" : "🔓";
-        st.lockBtn.title = locked ? $tSync("tooltip.unlock") : $tSync("tooltip.lock");
-    }
-    if (st.updateClearButton) st.updateClearButton();
+    if (!st.locked) return;
 
-    // When a locked result is loaded, restore it into the panel display so the
-    // user sees exactly what will be returned (and what downstream nodes use).
-    if (locked) {
-        const w = getLockWidgets(node);
-        st.content = (w.lockedText && w.lockedText.value) || "";
-        st.reasoning = (w.lockedReasoning && w.lockedReasoning.value) || "";
-        st.lastDone = true;
-        st.streaming = false;
-        st.error = "";
-        renderText(node);
-    }
-}
-
-// Extract the locked result directly from a node's configure data (the object
-// passed to onConfigure, which carries widgets_values / widgets_values_named).
-//
-// Why not rely on the restored widget values? ComfyUI restores widget values
-// from the widgets_values array by iterating node.widgets in order, skipping
-// widgets whose serialize === false. But the button widgets added by this node
-// (Save/Delete/Refresh/Stop) end up with serialize !== false after a reload,
-// which shifts the array indices and prevents use_locked / locked_text /
-// locked_reasoning from being restored correctly. Reading the configure data
-// directly (by name when possible) is robust against that index shift.
-function extractLockedFromConfig(config) {
-    if (!config) return null;
-    // Prefer widgets_values_named (keyed by widget name) when present.
-    const named = config.widgets_values_named;
-    if (named && typeof named === "object" && named.use_locked) {
-        return {
-            locked: true,
-            text: named.locked_text || "",
-            reasoning: named.locked_reasoning || "",
-        };
-    }
-    // Fall back to widgets_values (array). use_locked / locked_text /
-    // locked_reasoning are the last three schema widgets.
-    if (Array.isArray(config.widgets_values) && config.widgets_values.length >= 3) {
-        const wv = config.widgets_values;
-        if (wv[wv.length - 3]) {
-            return {
-                locked: true,
-                text: wv[wv.length - 2] || "",
-                reasoning: wv[wv.length - 1] || "",
-            };
-        }
-    }
-    return null;
-}
-
-// Apply a locked result (from configure data) to the panel UI.
-function applyLockedState(node, locked, text, reasoning) {
-    const st = getState(node);
-    st.locked = locked;
-    st.content = text || "";
-    st.reasoning = reasoning || "";
+    // Locked: display exactly what execute() will return — read from the
+    // authority copy, falling back to the transport widgets for legacy workflows.
+    const w = getLockWidgets(node);
+    st.content = lock.present ? lock.text : ((w.lockedText && w.lockedText.value) || "");
+    st.reasoning = lock.present ? lock.reasoning : ((w.lockedReasoning && w.lockedReasoning.value) || "");
     st.lastDone = true;
     st.streaming = false;
     st.error = "";
-    if (st.lockBtn) {
-        st.lockBtn.textContent = locked ? "🔒" : "🔓";
-        st.lockBtn.title = locked ? $tSync("tooltip.unlock") : $tSync("tooltip.lock");
+    renderText(node);
+}
+
+// Re-apply the locked state from the workflow (node.properties authority copy),
+// migrating legacy workflows on the way. Idempotent: safe to call any number of
+// times, including after ComfyUI has (re)restored the widget values.
+//
+// NOTE: no positional parsing of `widgets_values` happens anywhere any more.
+// That array is index-based by design, so it is guaranteed to break once the
+// widget set changes; the authority copy is name-keyed and therefore stable.
+export function resyncLockFromProperties(node) {
+    const lock = readLock(node);
+    if (lock.present) {
+        // The transport widgets may hold nothing (or values restored
+        // positionally into the wrong widget): force them back in line with the
+        // authority copy so the API prompt carries what the panel displays.
+        syncLockWidgets(node, lock.locked, lock.text, lock.reasoning);
+        applyLockedState(node, lock.locked, lock.text, lock.reasoning);
+        return;
     }
-    if (st.updateClearButton) st.updateClearButton();
+
+    // Legacy workflow: the locked result only exists inside the three widgets
+    // (restored by name by now). Migrate it into the authority copy so no later
+    // load ever depends on widget layout again.
+    const w = getLockWidgets(node);
+    const locked = !!(w.useLocked && w.useLocked.value);
+    const text = (w.lockedText && w.lockedText.value) || "";
+    const reasoning = (w.lockedReasoning && w.lockedReasoning.value) || "";
+    if (!locked && !text && !reasoning) {
+        syncLockedState(node);
+        return;
+    }
+    console.info("[zyd232] Migrating legacy locked result into node.properties." + LOCK_PROP);
+    writeLock(node, locked, text, reasoning);
+    applyLockedState(node, locked, text, reasoning);
+}
+
+// Mirror the authority copy into the transport widgets. Called right before the
+// node is serialized so the saved `widgets_values` (and any exported API
+// workflow) always agrees with the workflow's own lock record — even when
+// ComfyUI restored the widgets positionally into the wrong slots earlier.
+export function flushLockToWidgets(node) {
+    const lock = readLock(node);
+    if (!lock.present) return;
+    syncLockWidgets(node, lock.locked, lock.text, lock.reasoning);
+}
+
+// Apply a known lock value to the panel UI.
+function applyLockedState(node, locked, text, reasoning) {
+    const st = getState(node);
+    st.locked = !!locked;
+    // Only touch the displayed text when there is something to show: an
+    // "unlocked and empty" record must not wipe what is currently on screen.
+    if (locked || text || reasoning) {
+        st.content = text || "";
+        st.reasoning = reasoning || "";
+        st.lastDone = true;
+        st.streaming = false;
+        st.error = "";
+    }
+    updateLockUi(node);
     renderText(node);
 }
 
 // ============ Rendering ============
+//
+// Rendering is split in two so a streamed chunk costs O(chunk) instead of
+// O(total text):
+//
+//   * rebuildPanel()  — builds the DOM structure (headers + text blocks) and is
+//                       only called when that structure changes (start / done /
+//                       error / toggle reasoning / clear / lock).
+//   * renderText()    — paints the current state. When the structure is
+//                       unchanged it appends only the newly arrived characters
+//                       to the existing Text nodes.
+//
+// Renders are additionally coalesced to one per animation frame by
+// scheduleRender(), because chunks arrive much faster than the screen repaints.
 
-function renderText(node) {
+// Signature of the DOM structure the panel currently needs.
+function currentSignature(st) {
+    if (st.error) return "error";
+    const hasReasoning = !!(st.showReasoning && st.reasoning);
+    const hasContent = !!st.content;
+    if (!hasReasoning && !hasContent) return "placeholder";
+    return (hasReasoning ? "r" : "") + (hasContent ? "c" : "");
+}
+
+// Rebuild the panel content from scratch and remember the Text nodes so later
+// chunks can be appended incrementally.
+function rebuildPanel(node) {
     const st = getState(node);
-    if (!st.textEl) return;
+    const el = st.textEl;
 
     // Build the display using DOM nodes and textContent only. This guarantees
     // that any angle brackets or other markup in the streamed text (e.g.
     // "<subject 1>") are rendered literally and never interpreted as HTML,
     // which also prevents injection attacks.
-    st.textEl.replaceChildren();
+    el.replaceChildren();
+    st.contentTextNode = null;
+    st.reasoningTextNode = null;
+    st.renderedContentLen = 0;
+    st.renderedReasoningLen = 0;
 
-    const hasReasoning = st.showReasoning && st.reasoning;
-    const hasContent = !!st.content;
+    const sig = currentSignature(st);
+    st.renderedSig = sig;
 
     // Error: show the error description prominently in red instead of a result.
-    if (st.error) {
+    if (sig === "error") {
         const errHeader = document.createElement("div");
         errHeader.style.color = "#e53935";
         errHeader.style.fontWeight = "bold";
         errHeader.textContent = $tSync("header.error");
-        st.textEl.appendChild(errHeader);
+        el.appendChild(errHeader);
 
         const errBody = document.createElement("div");
         errBody.style.color = "#e53935";
         errBody.style.whiteSpace = "pre-wrap";
         errBody.textContent = st.error;
-        st.textEl.appendChild(errBody);
-    } else if (!hasReasoning && !hasContent) {
+        el.appendChild(errBody);
+        return;
+    }
+
+    if (sig === "placeholder") {
         const placeholder = document.createElement("div");
         placeholder.style.color = "#666";
         placeholder.textContent = $tSync("status.waiting");
-        st.textEl.appendChild(placeholder);
-    } else {
-        if (hasReasoning) {
-            const header = document.createElement("div");
-            header.style.color = "#7aa2f7";
-            header.style.fontWeight = "bold";
-            header.textContent = $tSync("header.reasoning");
-            st.textEl.appendChild(header);
-
-            const reasoning = document.createElement("div");
-            reasoning.style.color = "#9a9a9a";
-            reasoning.textContent = st.reasoning;
-            st.textEl.appendChild(reasoning);
-
-            st.textEl.appendChild(document.createElement("br"));
-        }
-        if (hasContent) {
-            const header = document.createElement("div");
-            header.style.color = "#7aa2f7";
-            header.style.fontWeight = "bold";
-            header.textContent = $tSync("header.output");
-            st.textEl.appendChild(header);
-
-            const content = document.createElement("div");
-            content.textContent = st.content;
-            st.textEl.appendChild(content);
-        }
+        el.appendChild(placeholder);
+        return;
     }
 
-    // Auto-scroll to bottom
+    if (sig.indexOf("r") >= 0) {
+        const header = document.createElement("div");
+        header.style.color = "#7aa2f7";
+        header.style.fontWeight = "bold";
+        header.textContent = $tSync("header.reasoning");
+        el.appendChild(header);
+
+        const reasoning = document.createElement("div");
+        reasoning.style.color = "#9a9a9a";
+        st.reasoningTextNode = document.createTextNode(st.reasoning);
+        reasoning.appendChild(st.reasoningTextNode);
+        el.appendChild(reasoning);
+        st.renderedReasoningLen = st.reasoning.length;
+
+        el.appendChild(document.createElement("br"));
+    }
+
+    if (sig.indexOf("c") >= 0) {
+        const header = document.createElement("div");
+        header.style.color = "#7aa2f7";
+        header.style.fontWeight = "bold";
+        header.textContent = $tSync("header.output");
+        el.appendChild(header);
+
+        const content = document.createElement("div");
+        st.contentTextNode = document.createTextNode(st.content);
+        content.appendChild(st.contentTextNode);
+        el.appendChild(content);
+        st.renderedContentLen = st.content.length;
+    }
+}
+
+// Bring one Text node up to date with `fullText` and return the new tracked
+// length. Streaming only ever appends, so the common case is a single
+// appendData() call: the engine then re-lays-out only that text block instead
+// of the whole panel.
+function syncTextNode(textNode, fullText, renderedLen) {
+    if (!textNode) return 0;
+    if (fullText.length > renderedLen) {
+        // Fast path: one appendData() for the newly arrived characters.
+        textNode.appendData(fullText.slice(renderedLen));
+    } else if (fullText.length < renderedLen || textNode.data !== fullText) {
+        // Content was truncated, reset, or replaced without a structure change
+        // (e.g. a restored locked result of the same length).
+        textNode.nodeValue = fullText;
+    }
+    return fullText.length;
+}
+
+function renderText(node) {
+    const st = getState(node);
+    if (!st.textEl) return;
+    // The node was removed while a coalesced render was still queued: the panel
+    // is detached, so there is nothing to paint.
+    if (st.textEl.isConnected === false) return;
+
+    // NOTE: painting is deliberately NOT skipped while the panel is collapsed or
+    // hidden. Writing into a `display:none` / collapsed subtree is cheap (the
+    // panel has `contain: layout style`, and a hidden subtree is not laid out at
+    // all), whereas deferring it needed a "repaint is owed" flag that had to be
+    // flushed later by a visibility notification. When that notification was
+    // missed — e.g. floating_window.js assigned `panel.style.display` directly —
+    // the panel stayed permanently empty until the user happened to click a
+    // title-bar button. Drawing unconditionally makes the visible content
+    // independent of all visibility bookkeeping.
+
+    if (currentSignature(st) !== st.renderedSig) {
+        rebuildPanel(node);
+    } else {
+        st.renderedContentLen = syncTextNode(st.contentTextNode, st.content, st.renderedContentLen);
+        st.renderedReasoningLen = syncTextNode(st.reasoningTextNode, st.reasoning, st.renderedReasoningLen);
+    }
+
+    // Auto-scroll to the bottom. Assigning a huge scrollTop lets the browser
+    // clamp to the maximum scroll offset, so we never have to *read*
+    // scrollHeight (a read after a DOM write forces a synchronous layout of the
+    // whole document — very expensive once Nodes 2.0 renders nodes as real DOM).
     if (st.autoScroll) {
-        st.textEl.scrollTop = st.textEl.scrollHeight;
+        st.textEl.scrollTop = Number.MAX_SAFE_INTEGER;
     }
 
     // Update status
@@ -465,6 +642,23 @@ function renderText(node) {
     }
 }
 
+// Coalesce rendering to at most one paint per animation frame. WebSocket chunks
+// arrive far faster than the browser can repaint, so without this every chunk
+// queued another full render and the panel fell further and further behind the
+// backend (it kept "streaming" long after the generation had finished).
+function scheduleRender(node) {
+    const st = getState(node);
+    if (st.renderScheduled) return;
+    st.renderScheduled = true;
+    const raf = (typeof requestAnimationFrame === "function")
+        ? requestAnimationFrame
+        : (cb) => setTimeout(cb, 16);
+    raf(() => {
+        st.renderScheduled = false;
+        renderText(node);
+    });
+}
+
 // ============ WebSocket Event Handling ============
 
 // Map of scopeKey(tabKey, nodeId) -> node, so events can be routed to the correct
@@ -479,6 +673,13 @@ const nodeById = new Map();
 // so the content that was streamed while the node was absent is not lost.
 // Keyed by scopeKey(tabKey, nodeId) so buffers of same-id nodes in different
 // workflow tabs never mix.
+//
+// The buffer is always *consumed*, never abandoned: it is replayed when the node
+// is registered again (or dynamically adopted by handleStreamEvent), and if the
+// node is destroyed before that happens it is folded into the pendingState
+// snapshot instead (see onRemoved / foldEventsIntoSnapshot). Buffer entries are
+// therefore never lost and never linger around to be replayed onto a different
+// instance that later reuses the same key.
 const pendingEvents = new Map();
 
 // Snapshot of a node's streaming state (content/reasoning/streaming flags)
@@ -488,7 +689,17 @@ const pendingEvents = new Map();
 // restored onto the new node so previously streamed content is not lost.
 // Keyed by scopeKey(tabKey, nodeId) — snapshots are isolated per workflow tab,
 // so a same-id node in another tab can never restore someone else's content.
+//
+// A snapshot additionally carries `pendingAutoLock` (bool): it is set when a
+// folded `done` event completed successfully while the node was absent, so
+// restorePendingState() can still apply the auto_lock side effect on the new
+// instance even though the "done" event itself was never replayed.
 const pendingState = new Map();
+
+// Hard cap on the number of buffered events per (tab, node). Adjacent chunks are
+// merged on arrival (see bufferEvent), so a buffer normally holds just
+// [start, chunk, done]; this cap only guards against pathological streams.
+const PENDING_EVENTS_MAX = 64;
 
 // Determine which workflow tab an incoming stream event belongs to.
 // Preferred: the tab that queued the prompt (prompt_id -> tab, recorded at queue
@@ -552,6 +763,40 @@ function findNodeById(id) {
     return null;
 }
 
+// Fold buffered stream events into a pendingState snapshot (pure data reduction:
+// no DOM touches, no rendering).
+//
+// This mirrors applyStreamEventToNode() branch by branch — start resets, chunk
+// appends, done finalizes — so that a generation which finished while its node
+// was absent from the frontend ends up with exactly the same state as if the
+// events had been applied live. `locked` is not handled here: a locked panel
+// ignores stream events entirely, and onRemoved() discards the buffer in that
+// case instead of folding it.
+function foldEventsIntoSnapshot(snap, events) {
+    for (const ev of events) {
+        if (!ev) continue;
+        if (ev.start) {
+            snap.content = "";
+            snap.reasoning = "";
+            snap.streaming = true;
+            snap.lastDone = false;
+            snap.error = "";
+        } else if (ev.done) {
+            snap.streaming = false;
+            snap.lastDone = !ev.stopped && !ev.error;
+            snap.error = ev.error || "";
+            // The generation completed successfully while the node was absent:
+            // remember that auto_lock still has to be applied after the node is
+            // recreated (see restorePendingState).
+            if (snap.lastDone) snap.pendingAutoLock = true;
+        } else {
+            snap.content += ev.content || "";
+            snap.reasoning += ev.reasoning_content || "";
+        }
+    }
+    return snap;
+}
+
 // Restore a node's streaming state snapshot (captured when the node was removed
 // because its workflow tab was deactivated) onto a freshly recreated node. This
 // preserves content that was already accumulated before the node was destroyed.
@@ -569,23 +814,109 @@ function restorePendingState(node) {
     st.lastDone = !!snap.lastDone;
     st.locked = !!snap.locked;
     st.error = snap.error || "";
+    // The workflow's authority copy always wins over the in-memory snapshot: a
+    // locked result belongs to the saved workflow, not to this page session.
+    const lock = readLock(node);
+    if (lock.present && lock.locked) {
+        st.locked = true;
+        st.content = lock.text;
+        st.reasoning = lock.reasoning;
+    } else if (lock.present) {
+        st.locked = false;
+    }
     renderText(node);
+
+    // The generation may have completed *while* this node was absent, in which
+    // case its `done` event was folded into the snapshot instead of replayed —
+    // so the auto_lock side effect has not happened yet. Apply it now, otherwise
+    // the result would not be persisted into the locked_* widgets and the next
+    // run would call the LLM again.
+    //
+    // Deferred to the next macrotask so it runs after configure() has finished
+    // restoring the widget values from the workflow (writing them any earlier
+    // would be overwritten). The isNodeLocked() re-check makes this idempotent.
+    if (snap.pendingAutoLock && st.lastDone && !st.locked && isAutoLockEnabled(node)) {
+        setTimeout(() => {
+            if (!isNodeLocked(node) && isAutoLockEnabled(node)) lockResult(node);
+        }, 0);
+    }
 }
 
-// Replay buffered stream events for a node that has just been registered. This
+// Whether an event is an incremental chunk (as opposed to a state transition).
+function isChunkEvent(data) {
+    return !!data && !data.start && !data.done && !data.error;
+}
+
+// Buffer an event for a node that is not currently present in the frontend.
+//
+// Adjacent chunks are merged into a single buffered entry so that:
+//   * a long generation that runs while the workflow tab is inactive cannot grow
+//     the buffer unboundedly (a buffer normally holds just [start, chunk, done]),
+//   * replaying it later costs one event instead of hundreds.
+//
+// `start` / `done` / `error` are never merged, so the state-machine ordering of a
+// generation is preserved exactly.
+//
+// A NEW object is created for a merged entry: the incoming event object is owned
+// by the WebSocket layer (event.detail) and other listeners may still hold it, so
+// it must never be mutated in place.
+function bufferEvent(key, data) {
+    let buf = pendingEvents.get(key);
+    if (!buf) {
+        buf = [];
+        pendingEvents.set(key, buf);
+    }
+    const last = buf[buf.length - 1];
+    if (last && isChunkEvent(last) && isChunkEvent(data)) {
+        buf[buf.length - 1] = {
+            ...last,
+            content: (last.content || "") + (data.content || ""),
+            reasoning_content: (last.reasoning_content || "") + (data.reasoning_content || ""),
+        };
+        return;
+    }
+    buf.push(data);
+    // Defensive cap (never reached in practice with the merging above): drop the
+    // oldest chunks so a pathological producer cannot grow the buffer unboundedly.
+    while (buf.length > PENDING_EVENTS_MAX) {
+        const idx = buf.findIndex((ev, i) => i > 0 && i < buf.length - 1 && isChunkEvent(ev));
+        if (idx < 0) break;
+        buf.splice(idx, 1);
+    }
+}
+
+// Replay buffered stream events onto the node they were buffered for. This
 // restores content that was streamed while the node was absent from the
 // frontend (e.g. its workflow tab was not active). Events are replayed in
 // arrival order so the start/chunk/done sequence reconstructs the full result.
+//
+// IMPORTANT: the target node is passed in directly and the events are applied
+// without re-resolving their workflow tab. Re-resolving would go through
+// prompt_id -> tab ownership (web/tab_scope.js), whose entries are deleted as
+// soon as the prompt finishes (execution_success / execution_error /
+// execution_interrupted). A replay after that point would silently degrade to
+// "the currently active tab" and only reach the right node by coincidence of
+// timing. Binding the node here removes that dependency entirely: whatever the
+// tab-ownership map says, the events land on the node they were buffered for.
+//
+// Two call sites, both of which consume (delete) the buffer:
+//   * registerNode()          — normal path: the node is registered by
+//                               onAdded / onConfigure / the fallback timer.
+//   * handleStreamEvent()     — dynamic adoption: a node found in the loaded
+//                               graph receives a buffer that was produced
+//                               earlier under a mismatched tab key.
 function replayPendingEvents(node) {
     const key = scopeKey(getNodeTab(node), node.id);
     const events = pendingEvents.get(key);
     if (!events || events.length === 0) return;
     pendingEvents.delete(key);
     for (const ev of events) {
-        handleStreamEvent(ev);
+        applyStreamEventToNode(node, ev);
     }
 }
 
+// Route one incoming stream event: resolve its workflow tab, find the node it
+// belongs to, and either apply it or buffer it for later replay.
 function handleStreamEvent(data) {
     const tabKey = resolveEventTab(data);
     const key = scopeKey(tabKey, data.node_id);
@@ -609,25 +940,46 @@ function handleStreamEvent(data) {
                 } else {
                     if (!node.__zyd232Tab) node.__zyd232Tab = tabKey;
                     nodeById.set(key, node);
+                    // A buffer may already exist for this (tab, id) — e.g. the
+                    // events arrived while the node was registered under a
+                    // different/older tab key. registerNode() only replays on
+                    // registration, so without consuming it here the buffer
+                    // would linger forever and could later be replayed onto a
+                    // different instance reusing the same key. Only do it once
+                    // the widgets are restored, because a replayed `done` event
+                    // consults the auto_lock widget.
+                    if (node.__zyd232Configured) replayPendingEvents(node);
                 }
             }
         }
     }
     if (!node) {
         // The node is not present in the frontend at all (its workflow tab is not
-        // active and ComfyUI has unloaded that graph). Buffer the event so it can be
-        // replayed once the node is registered again. Keyed by (tab, id) so buffers
-        // of same-id nodes in different tabs never mix.
-        if (!pendingEvents.has(key)) pendingEvents.set(key, []);
-        pendingEvents.get(key).push(data);
+        // active and ComfyUI has unloaded that graph). Buffer the event (merging
+        // adjacent chunks) so it can be replayed once the node is registered
+        // again. Keyed by (tab, id) so buffers of same-id nodes in different tabs
+        // never mix.
+        bufferEvent(key, data);
         return;
     }
+    applyStreamEventToNode(node, data);
+}
+
+// Apply one stream event to an already-located node. This is the ONLY place that
+// mutates a node's streaming state, shared by the live path (handleStreamEvent)
+// and the buffered-replay path (replayPendingEvents) so both behave identically.
+function applyStreamEventToNode(node, data) {
     const st = getState(node);
 
     // When the result is locked, the backend skips LLM generation and does not
     // stream. Ignore any (stale) stream events so they cannot overwrite the
-    // locked content shown in the panel.
-    if (st.locked) return;
+    // locked content shown in the panel. The authority copy decides, so this can
+    // never disagree with what the workflow says even if st.locked went stale.
+    if (isNodeLocked(node)) {
+        st.locked = true;
+        return;
+    }
+    st.locked = false;
 
     if (data.done) {
         st.streaming = false;
@@ -667,6 +1019,9 @@ function handleStreamEvent(data) {
         st.error = "";
         st.content = "";
         st.reasoning = "";
+        // Re-pin the auto-scroll for the new generation (the user may have
+        // scrolled up to inspect the previous result).
+        st.autoScroll = true;
         renderText(node);
         return;
     }
@@ -677,12 +1032,16 @@ function handleStreamEvent(data) {
         st.streaming = true;
         st.content = "";
         st.reasoning = "";
+        st.autoScroll = true;
     }
 
     if (data.content) st.content += data.content;
     if (data.reasoning_content) st.reasoning += data.reasoning_content;
 
-    renderText(node);
+    // Coalesce to one paint per animation frame: chunks arrive much faster than
+    // the screen repaints, and repainting per chunk used to make the panel fall
+    // behind the backend (backlog of queued events).
+    scheduleRender(node);
 }
 
 // ============ Extension Registration ============
@@ -722,12 +1081,17 @@ export function setupStreamingPanel(node) {
                 // The node has pending state/events but has not been configured
                 // yet (onConfigure may not have fired). Retry shortly so the
                 // content is restored even if onConfigure is delayed or absent.
+                // Next macrotask (not 300ms): onConfigure normally arrives in
+                // the same task and makes this a no-op, but keeping the window
+                // as small as possible means the node is unlikely to be removed
+                // again before the buffer is consumed. Even if it is, the buffer
+                // is folded into the snapshot by onRemoved (nothing is lost).
                 setTimeout(() => {
                     if (configured) {
                         restorePendingState(node);
                         replayPendingEvents(node);
                     }
-                }, 300);
+                }, 0);
             }
             return true;
         }
@@ -764,20 +1128,21 @@ export function setupStreamingPanel(node) {
         // Mark the node as configured (widgets restored) so registerNode() can
         // restore state and replay buffered events with correct widget values.
         configured = true;
+        // Same information on the node itself, so code outside this closure
+        // (the dynamic-adoption branch of handleStreamEvent) can tell whether it
+        // is safe to replay buffered events onto this instance.
+        node.__zyd232Configured = true;
         registerNode();
         // After a workflow is loaded/pasted, restore the locked state (button
-        // icon, Clear availability, and the locked content display).
+        // icon, Clear availability, and the locked content display) from the
+        // name-keyed authority copy in node.properties. No positional parsing of
+        // widgets_values is involved, so this is immune to widget-order changes.
         //
-        // Prefer reading the locked result directly from the configure data
-        // (rest[0]) because ComfyUI's widget-value restore can misalign the
-        // widgets_values array indices (button widgets end up serialize !==
-        // false after reload), which would otherwise leave use_locked false.
-        const lockedInfo = extractLockedFromConfig(rest && rest[0]);
-        if (lockedInfo) {
-            applyLockedState(node, lockedInfo.locked, lockedInfo.text, lockedInfo.reasoning);
-        } else {
-            syncLockedState(node);
-        }
+        // The widget values themselves may not be restored yet at this point;
+        // llm_model_fetcher.js calls resyncLockFromProperties() again after its
+        // by-name widget restore, which is also where legacy workflows (lock only
+        // inside widgets_values) get migrated.
+        resyncLockFromProperties(node);
         if (origOnConfigure) return origOnConfigure(...rest);
     };
 
@@ -801,22 +1166,40 @@ export function setupStreamingPanel(node) {
         // ComfyUI destroys nodes that live in a non-active workflow tab, which
         // would otherwise wipe the accumulated streaming text. Saving it here
         // lets a recreated node restore the content when the tab is switched
-        // back. Only save when there is meaningful content or an in-progress
-        // stream, so we do not resurrect stale state for a freshly-cleared node.
+        // back. Nothing is written when the node has neither live state nor a
+        // pending buffer, so a freshly-cleared node never resurrects stale state.
         const st = getState(node);
-        if (st.content || st.reasoning || st.streaming || st.lastDone || st.error) {
-            pendingState.set(key, {
+        const buf = pendingEvents.get(key);
+        const hasLiveState = !!(st.content || st.reasoning || st.streaming || st.lastDone || st.error);
+
+        // Buffered events are NOT dropped here: they are folded into the
+        // snapshot so no text is lost when the node is destroyed before its
+        // buffer could be replayed (e.g. the node is removed again inside the
+        // deferred-replay window, or the buffer was produced by a tab-key
+        // mismatch and never replayed).
+        //
+        // Folding (rather than leaving the buffer in place) also guarantees the
+        // buffer cannot linger and later be replayed onto a *different* instance
+        // that happens to reuse the same (tab, id) key.
+        //
+        // A locked panel ignores all stream events (see applyStreamEventToNode),
+        // so in that case the buffer is simply discarded.
+        if (hasLiveState || (buf && buf.length && !st.locked)) {
+            const snap = {
                 content: st.content,
                 reasoning: st.reasoning,
                 streaming: st.streaming,
                 lastDone: st.lastDone,
                 locked: st.locked,
                 error: st.error,
-            });
+                pendingAutoLock: false,
+            };
+            if (buf && buf.length && !st.locked) foldEventsIntoSnapshot(snap, buf);
+            pendingState.set(key, snap);
         }
         nodeById.delete(key);
-        // Drop any buffered events for this node so they are not replayed into
-        // a stale/recreated instance later.
+        // The buffer has been consumed (folded above): never leave it behind, so
+        // it can never be replayed into a stale/recreated instance later.
         pendingEvents.delete(key);
         if (origRemoved) return origRemoved(...rest);
     };

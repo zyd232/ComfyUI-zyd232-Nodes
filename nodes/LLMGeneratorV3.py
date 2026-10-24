@@ -5,6 +5,7 @@ import base64
 import re
 import struct
 import threading
+import time
 import uuid
 import asyncio
 import concurrent.futures
@@ -245,6 +246,52 @@ def delete_config_file(name):
         return False
     del presets[safe_name]
     return _save_all_presets(presets)
+
+# ======================= Workflow property helpers =======================
+# The frontend keeps the authoritative locked result in the node's `properties`
+# record (keyed by name) rather than in the positional `widgets_values` array,
+# because ComfyUI stores widget values "by their relative position index" — any
+# change of the widget set would silently corrupt positional reads. `properties`
+# lives inside the same workflow JSON, so it is saved/shared with the workflow.
+# The key must stay in sync with LOCK_PROP in web/streaming_text.js.
+LOCK_PROP_NAME = "zyd232Lock"
+
+
+def _iter_workflow_nodes(workflow):
+    """Yield every node dict of a frontend workflow, subgraph nodes included.
+
+    A queued prompt flattens subgraphs into unique node ids, so auto-lock
+    metadata must search the subgraph definitions as well to find the node it is
+    patching.
+    """
+    if not isinstance(workflow, dict):
+        return
+    nodes = workflow.get("nodes")
+    if isinstance(nodes, list):
+        for n in nodes:
+            if isinstance(n, dict):
+                yield n
+    definitions = workflow.get("definitions")
+    subgraphs = definitions.get("subgraphs") if isinstance(definitions, dict) else None
+    if isinstance(subgraphs, list):
+        for sub in subgraphs:
+            if not isinstance(sub, dict):
+                continue
+            sub_nodes = sub.get("nodes")
+            if isinstance(sub_nodes, list):
+                for n in sub_nodes:
+                    if isinstance(n, dict):
+                        yield n
+
+
+def _write_lock_property(wf_node, lock_record):
+    """Write the lock record into a workflow node's `properties` (name-keyed)."""
+    props = wf_node.get("properties")
+    if not isinstance(props, dict):
+        props = {}
+        wf_node["properties"] = props
+    props[LOCK_PROP_NAME] = dict(lock_record)
+
 
 # ======================= HTTP Endpoints =======================
 
@@ -596,6 +643,22 @@ def _extract_error_message(e):
     return str(e)
 
 
+# Streaming event coalescing (see _stream_async). Local LLM servers emit
+# 20-60 SSE deltas per second; pushing one WebSocket event per delta floods the
+# frontend, which reacts by rebuilding its Streaming Text DOM once per event
+# (O(text) each -> O(text^2) overall) plus a forced synchronous layout. On big
+# workflows — especially Nodes 2.0, where every node is real DOM — the browser
+# cannot keep up, a backlog of queued events builds up, and the panel keeps
+# "streaming" long after the generation has already finished.
+#
+# We therefore buffer deltas and flush at most once per STREAM_FLUSH_INTERVAL
+# seconds (sooner when STREAM_FLUSH_CHARS characters are pending, so very fast
+# streams stay responsive). Nothing is ever delayed: the buffer is always
+# flushed before the terminal `done` event.
+STREAM_FLUSH_INTERVAL = 0.06   # seconds between WebSocket pushes
+STREAM_FLUSH_CHARS = 200       # ... or when this many characters are pending
+
+
 async def _stream_async(url, payload, headers, scope, adapter,
                         think_start_tag, think_end_tag, separate_thinking, push_done):
     """Asynchronously send a streaming (SSE) chat completion request and accumulate
@@ -617,67 +680,106 @@ async def _stream_async(url, payload, headers, scope, adapter,
     acc_reasoning = ""
     parser = _ThinkingStreamParser(think_start_tag, think_end_tag) if separate_thinking else None
 
-    async with aiohttp.ClientSession() as session:
-        async with session.post(url, json=payload, headers=headers) as resp:
-            # Raise for non-2xx so the caller's HTTPError fallback logic works.
-            # The body is wrapped in BytesIO so _extract_error_message() can read
-            # the server's error description (e.g. llama.cpp Jinja exceptions).
-            if resp.status >= 400:
-                body = await resp.text()
-                raise urllib.error.HTTPError(url, resp.status, body[:200], resp.headers, BytesIO(body.encode('utf-8')))
-            if push_done:
-                push_stream_event(scope, "", "", start=True)
-            async for raw_line in resp.content:
-                line = raw_line.decode('utf-8', errors='replace').strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[len("data:"):].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data)
-                except Exception:
-                    continue
-                # 使用适配器解析流式块（不同服务器格式不同）。
-                delta_text, delta_reasoning = adapter.parse_stream_chunk(chunk)
-                if not delta_text and not delta_reasoning:
-                    continue
+    # --- Coalesced push buffer ---------------------------------------------
+    # Deltas are accumulated here and pushed as a single event at most once per
+    # STREAM_FLUSH_INTERVAL (or immediately once STREAM_FLUSH_CHARS characters
+    # are pending). See the constants above for why this matters.
+    buf_text = []
+    buf_reasoning = []
+    last_flush = time.monotonic()
 
-                # If the API provides native reasoning_content, trust it directly.
-                if delta_reasoning:
-                    acc_reasoning += delta_reasoning
-                    push_stream_event(scope, "", delta_reasoning, done=False, stopped=False)
+    def flush_pending(force=False):
+        """Push the buffered deltas as one event (rate limited unless forced)."""
+        nonlocal last_flush
+        if not buf_text and not buf_reasoning:
+            return
+        now = time.monotonic()
+        if not force:
+            pending_chars = sum(len(p) for p in buf_text) + sum(len(p) for p in buf_reasoning)
+            if (now - last_flush) < STREAM_FLUSH_INTERVAL and pending_chars < STREAM_FLUSH_CHARS:
+                return
+        content_chunk = "".join(buf_text)
+        reasoning_chunk = "".join(buf_reasoning)
+        buf_text.clear()
+        buf_reasoning.clear()
+        last_flush = now
+        push_stream_event(scope, content_chunk, reasoning_chunk, done=False, stopped=False)
 
-                # For the content stream: when thinking is enabled and the API did
-                # not provide native reasoning, use the state machine to separate
-                # think-tagged reasoning from the final answer.
-                if delta_text:
-                    if parser is not None and not delta_reasoning:
-                        content_part, reasoning_part = parser.feed(delta_text)
-                        if content_part:
-                            acc_text += content_part
-                            push_stream_event(scope, content_part, "", done=False, stopped=False)
-                        if reasoning_part:
-                            acc_reasoning += reasoning_part
-                            push_stream_event(scope, "", reasoning_part, done=False, stopped=False)
-                    else:
-                        acc_text += delta_text
-                        push_stream_event(scope, delta_text, "", done=False, stopped=False)
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                # Raise for non-2xx so the caller's HTTPError fallback logic works.
+                # The body is wrapped in BytesIO so _extract_error_message() can read
+                # the server's error description (e.g. llama.cpp Jinja exceptions).
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise urllib.error.HTTPError(url, resp.status, body[:200], resp.headers, BytesIO(body.encode('utf-8')))
+                if push_done:
+                    # The "start" event is never coalesced: the frontend uses it to
+                    # reset the panel before the first chunk arrives.
+                    push_stream_event(scope, "", "", start=True)
+                async for raw_line in resp.content:
+                    line = raw_line.decode('utf-8', errors='replace').strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[len("data:"):].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except Exception:
+                        continue
+                    # 使用适配器解析流式块（不同服务器格式不同）。
+                    delta_text, delta_reasoning = adapter.parse_stream_chunk(chunk)
+                    if not delta_text and not delta_reasoning:
+                        continue
 
-                # Stop check (task.cancel() makes async for raise CancelledError,
-                # this is a fallback for non-cancel paths).
-                if is_generation_stopped():
-                    break
+                    # If the API provides native reasoning_content, trust it directly.
+                    if delta_reasoning:
+                        acc_reasoning += delta_reasoning
+                        buf_reasoning.append(delta_reasoning)
 
-            # Flush any remaining buffered text from the state machine.
-            if parser is not None:
-                content_part, reasoning_part = parser.flush()
-                if content_part:
-                    acc_text += content_part
-                    push_stream_event(scope, content_part, "", done=False, stopped=False)
-                if reasoning_part:
-                    acc_reasoning += reasoning_part
-                    push_stream_event(scope, "", reasoning_part, done=False, stopped=False)
+                    # For the content stream: when thinking is enabled and the API did
+                    # not provide native reasoning, use the state machine to separate
+                    # think-tagged reasoning from the final answer.
+                    if delta_text:
+                        if parser is not None and not delta_reasoning:
+                            content_part, reasoning_part = parser.feed(delta_text)
+                            if content_part:
+                                acc_text += content_part
+                                buf_text.append(content_part)
+                            if reasoning_part:
+                                acc_reasoning += reasoning_part
+                                buf_reasoning.append(reasoning_part)
+                        else:
+                            acc_text += delta_text
+                            buf_text.append(delta_text)
+
+                    # Push the coalesced chunk (no-op inside the rate window).
+                    flush_pending()
+
+                    # Stop check (task.cancel() makes async for raise CancelledError,
+                    # this is a fallback for non-cancel paths).
+                    if is_generation_stopped():
+                        break
+
+                # Flush any remaining buffered text from the state machine and the
+                # coalescing buffer, so no text is lost before the terminal event.
+                if parser is not None:
+                    content_part, reasoning_part = parser.flush()
+                    if content_part:
+                        acc_text += content_part
+                        buf_text.append(content_part)
+                    if reasoning_part:
+                        acc_reasoning += reasoning_part
+                        buf_reasoning.append(reasoning_part)
+                flush_pending(force=True)
+    finally:
+        # Never lose the tail of the stream: when the task is cancelled (Stop
+        # button) CancelledError is raised inside the loop, so this finally block
+        # is what pushes the still-buffered characters to the frontend and keeps
+        # the panel in sync with the partial text that execute() returns.
+        flush_pending(force=True)
 
     if push_done:
         push_stream_event(scope, "", "", done=True, stopped=is_generation_stopped())
@@ -825,20 +927,25 @@ class zyd232_LLMGeneratorV3(io.ComfyNode):
                     display_name="Enable Audio",
                     tooltip="Encode and send audio references to the API (only if the model supports audio)"),
 
-                # --- Locked-result persistence (hidden widgets) --- #
-                # These three inputs back the "Lock result" button on the Streaming
-                # Text panel. They are hidden from the node UI (see
-                # web/llm_model_fetcher.js) but are serialized into the workflow JSON
-                # and passed to execute(). When use_locked is true, execute() skips the
-                # LLM call and returns the locked text/reasoning directly, so re-running
-                # the workflow (or sharing it) does not require calling the LLM again.
-                io.Boolean.Input("use_locked", default=False,
+                # --- Locked-result transport inputs --- #
+                # These three inputs carry the locked result to execute(). They are
+                # NOT the storage authority: the frontend keeps the authoritative
+                # copy in the node's `properties` (workflow JSON, name-keyed) and
+                # mirrors it into these widgets by widget name before queueing, so
+                # nothing here depends on widget order. When use_locked is true,
+                # execute() skips the LLM call and returns the locked
+                # text/reasoning directly, so re-running the workflow (or sharing
+                # it) does not require calling the LLM again.
+                #
+                # `advanced=True` keeps them out of the node UI using ComfyUI's own
+                # mechanism, instead of overriding widget draw/computeSize in JS.
+                io.Boolean.Input("use_locked", default=False, advanced=True,
                     display_name="Use Locked",
                     tooltip="When true, skip LLM generation and return the locked result"),
-                io.String.Input("locked_text", default="",
+                io.String.Input("locked_text", default="", advanced=True,
                     display_name="Locked Text",
                     tooltip="Locked final text returned when use_locked is true"),
-                io.String.Input("locked_reasoning", default="",
+                io.String.Input("locked_reasoning", default="", advanced=True,
                     display_name="Locked Reasoning",
                     tooltip="Locked reasoning text returned when use_locked is true"),
 
@@ -1480,16 +1587,20 @@ class zyd232_LLMGeneratorV3(io.ComfyNode):
         # --- Auto-lock persistence into the executing prompt & workflow ---
         # When auto_lock is enabled and the generation completed (not stopped),
         # write the generated text/reasoning into this node's inputs inside the
-        # currently-executing prompt AND into the frontend canvas workflow
-        # (extra_pnginfo.workflow).
+        # currently-executing prompt AND into the node record of the frontend
+        # canvas workflow (extra_pnginfo.workflow).
         #
         # Why both? ComfyUI keeps two independent representations:
-        #   * prompt  -> backend execution API JSON (dynprompt.get_original_prompt())
+        #   * prompt   -> backend execution API JSON (dynprompt.get_original_prompt())
         #   * workflow -> frontend canvas UI workflow (extra_pnginfo.workflow)
         # When a saved image/video is dragged back into ComfyUI, the frontend
-        # loads the *workflow* (not the prompt), so the LLM node's hidden widgets
-        # must be updated in BOTH so the Streaming Text panel shows the locked
-        # state and text after reload.
+        # loads the *workflow* (not the prompt), so both must be updated for the
+        # Streaming Text panel to show the locked state after reload.
+        #
+        # The workflow side is written into the node's `properties` (same
+        # name-keyed record the frontend uses). It deliberately does NOT touch
+        # `widgets_values`: that array is positional, so writing wv[-3]/wv[-2]/
+        # wv[-1] corrupts unrelated widgets as soon as the widget set changes.
         if auto_lock and not _generation_was_stopped:
             try:
                 hidden = getattr(cls, "hidden", None)
@@ -1507,29 +1618,19 @@ class zyd232_LLMGeneratorV3(io.ComfyNode):
                 extra_pnginfo = getattr(hidden, "extra_pnginfo", None) if hidden is not None else None
                 workflow = (extra_pnginfo or {}).get("workflow") if isinstance(extra_pnginfo, dict) else None
                 if isinstance(workflow, dict):
-                    nodes_list = workflow.get("nodes")
-                    if isinstance(nodes_list, list):
-                        for wf_node in nodes_list:
-                            if not isinstance(wf_node, dict):
-                                continue
-                            # Match by id first, fall back to type.
-                            if str(wf_node.get("id")) != str(node_id) and wf_node.get("type") != "zyd232 LLMGenerator":
-                                continue
-                            named = wf_node.get("widgets_values_named")
-                            if isinstance(named, dict):
-                                named["use_locked"] = True
-                                named["locked_text"] = final_text
-                                named["locked_reasoning"] = reasoning
-                            else:
-                                wv = wf_node.get("widgets_values")
-                                if isinstance(wv, list) and len(wv) >= 3:
-                                    # use_locked / locked_text / locked_reasoning are the
-                                    # last three schema widgets (buttons are serialize:false).
-                                    wv[-3] = True
-                                    wv[-2] = final_text
-                                    wv[-1] = reasoning
-                            print("[zyd232 LLM] Auto-lock persisted into workflow for reload.")
-                            break
+                    lock_record = {
+                        "v": 1,
+                        "locked": True,
+                        "text": final_text,
+                        "reasoning": reasoning,
+                    }
+                    for wf_node in _iter_workflow_nodes(workflow):
+                        # Match by id first, fall back to type.
+                        if str(wf_node.get("id")) != str(node_id) and wf_node.get("type") != "zyd232 LLMGenerator":
+                            continue
+                        _write_lock_property(wf_node, lock_record)
+                        print("[zyd232 LLM] Auto-lock persisted into workflow for reload.")
+                        break
             except Exception as e:
                 print(f"[zyd232 LLM] Failed to auto-lock prompt: {e}")
 

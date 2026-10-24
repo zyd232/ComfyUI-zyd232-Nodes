@@ -36,6 +36,51 @@ const liveWindows = new Map();
 
 let positionSyncInstalled = false;
 
+// Cached bounding rect of the canvas element.
+//
+// The per-frame position sync used to call canvas.getBoundingClientRect() for
+// every window on every canvas redraw. A geometry read right after the panel's
+// DOM/style writes forces a synchronous layout of the whole document — very
+// expensive when Nodes 2.0 renders every node as real DOM, and it made the
+// Streaming Text panel fall far behind the backend during large runs. The rect
+// is practically static (the canvas fills a container), so cache it and only
+// invalidate on resize / ancestor scroll.
+let cachedCanvasRect = null;
+let canvasRectWatchInstalled = false;
+
+function getCachedCanvasRect(canvasEl) {
+    if (!cachedCanvasRect) cachedCanvasRect = canvasEl.getBoundingClientRect();
+    return cachedCanvasRect;
+}
+
+function invalidateCanvasRect() {
+    cachedCanvasRect = null;
+}
+
+function installCanvasRectWatch(canvasEl) {
+    if (canvasRectWatchInstalled) return;
+    canvasRectWatchInstalled = true;
+    invalidateCanvasRect();
+    try {
+        // ResizeObserver catches container resizes (window resize, sidebar
+        // toggles, fullscreen, ...) without polling.
+        const ro = new ResizeObserver(() => invalidateCanvasRect());
+        ro.observe(canvasEl);
+    } catch (err) { /* ResizeObserver unavailable: fall back to window resize */ }
+    window.addEventListener("resize", invalidateCanvasRect);
+    // Capture phase so scrolling of any ancestor container also invalidates the
+    // rect. Only a scroll that actually moves the canvas matters — notably NOT
+    // the scrolls of our own panels: their streaming auto-scroll fires a scroll
+    // event on every frame, which would invalidate the cache forever and bring
+    // back the per-frame layout read this cache exists to avoid.
+    window.addEventListener("scroll", (e) => {
+        const t = e.target;
+        if (t && t.nodeType === 1 && typeof t.contains === "function" && t.contains(canvasEl)) {
+            invalidateCanvasRect();
+        }
+    }, true);
+}
+
 // ============ Small helpers ============
 
 /**
@@ -90,7 +135,9 @@ function applyWindowTransform(win) {
 
     const ds = canvas.ds;
     const scale = ds.scale;
-    const rect = canvas.canvas.getBoundingClientRect();
+    // Use the cached rect instead of reading it here (see getCachedCanvasRect).
+    installCanvasRectWatch(canvas.canvas);
+    const rect = getCachedCanvasRect(canvas.canvas);
 
     // baseLeft/baseTop = screen position of the node's top-left corner.
     const baseLeft = rect.left + (node.pos[0] + ds.offset[0]) * scale;
@@ -132,6 +179,11 @@ function applyWindowTransform(win) {
 }
 
 function syncAllWindows() {
+    // Self-healing graph hook: ComfyUI replaces `app.graph` when a workflow is
+    // loaded/switched, so the change hook is (re)attached to whatever graph is
+    // current. This keeps visibility correct even when `onDrawForeground` fires
+    // rarely (Nodes 2.0 renders nodes as real DOM).
+    hookGraphChange(app.graph);
     for (const win of liveWindows.values()) {
         if (!win.panel || !win.panel.isConnected) continue;
         // When followGraph is enabled, only show the window while the currently
@@ -141,13 +193,25 @@ function syncAllWindows() {
         // windows whose parent is on the main graph, and vice-versa.
         if (win.followGraph) {
             const visible = app.canvas?.graph === win.node.graph;
-            const want = visible ? "flex" : "none";
-            if (win.panel.style.display !== want) {
-                win.panel.style.display = want;
-            }
+            // setVisible is the ONLY place that touches display, so the owner is
+            // always notified when the window appears/disappears.
+            win.setVisible(visible);
+            // A hidden window needs no positioning at all: skip it so the
+            // per-frame loop stays cheap when many windows are attached.
+            if (!visible) continue;
         }
         applyWindowTransform(win);
     }
+}
+
+// Attach the graph-change resync hook to the current graph (idempotent).
+let lastHookedGraph = null;
+function hookGraphChange(graph) {
+    if (!graph || graph === lastHookedGraph) return;
+    lastHookedGraph = graph;
+    chainCallback(graph, "onAfterChange", () => {
+        syncAllWindows();
+    });
 }
 
 function installPositionSync() {
@@ -181,6 +245,9 @@ function installPositionSync() {
  *   that contains the node (node.graph). This keeps the window attached to the
  *   interface where its parent node lives (e.g. hiding it when entering a
  *   subgraph if the node is on the main graph, and vice-versa).
+ * @param {Function} [options.onVisibility] - Called with a boolean whenever the
+ *   window becomes visible/hidden because the displayed graph changed. Lets the
+ *   owner skip DOM work while hidden and catch up once shown again.
  * @returns {object} The window controller.
  */
 export function createFloatingWindow(node, options = {}) {
@@ -232,6 +299,10 @@ export function createFloatingWindow(node, options = {}) {
         boxShadow: "0 0 10px rgba(0,0,0,0.6)",
         zIndex: "100",
         overflow: "hidden",
+        // Layout containment keeps content changes inside this subtree, so
+        // appending streamed text does not invalidate the layout of the whole
+        // page (which contains every DOM-rendered node in Nodes 2.0).
+        contain: "layout style",
         transformOrigin: "0 0",
         // Use ComfyUI's default font variable so the panel (title bar, buttons,
         // body) follows the frontend's configured font and theme.
@@ -331,6 +402,7 @@ export function createFloatingWindow(node, options = {}) {
         _collapsed: false,
         _geom: readGeom(),
         _onCollapse: options.onCollapse || null,
+        _onVisibility: options.onVisibility || null,
     };
 
     // ---- Geometry accessors ----
@@ -363,6 +435,28 @@ export function createFloatingWindow(node, options = {}) {
         if (win._onCollapse) win._onCollapse(win._collapsed);
     };
     win.toggleCollapsed = () => win.setCollapsed(!win._collapsed);
+
+    // ---- Visibility (single source of truth) ----
+    // Every code path that shows/hides the window MUST go through this, so the
+    // owner always receives `onVisibility`. Direct `panel.style.display`
+    // assignments previously bypassed the callback, which silently broke
+    // consumers that relied on the notification to flush deferred work (the
+    // Streaming Text panel used to stay empty after a workflow reload until the
+    // user clicked a title-bar button).
+    win.setVisible = (visible) => {
+        const want = visible ? "flex" : "none";
+        if (panel.style.display === want) return;
+        panel.style.display = want;
+        if (win._onVisibility) win._onVisibility(visible);
+    };
+
+    // Re-apply graph-following visibility and position. Safe to call any time;
+    // used as a belt-and-braces resync from node.onAdded / graph changes.
+    win.refresh = () => {
+        hookGraphChange(app.graph);
+        if (followGraph) win.setVisible(app.canvas?.graph === node.graph);
+        if (panel.style.display !== "none") applyWindowTransform(win);
+    };
 
     // ---- Drag (title bar) ----
     function startDrag(e) {
@@ -446,10 +540,11 @@ export function createFloatingWindow(node, options = {}) {
     installPositionSync();
     applyWindowTransform(win);
     // Apply the initial graph-following visibility so a window whose parent
-    // node is not on the currently displayed graph starts hidden.
+    // node is not on the currently displayed graph starts hidden. Goes through
+    // setVisible() so the owner is notified (and cannot miss a visibility
+    // change made from here).
     if (followGraph) {
-        const visible = app.canvas?.graph === node.graph;
-        panel.style.display = visible ? "flex" : "none";
+        win.setVisible(app.canvas?.graph === node.graph);
     }
 
     // ---- Lifecycle: restore on load, clean up on remove ----
@@ -463,9 +558,14 @@ export function createFloatingWindow(node, options = {}) {
         // Re-apply graph-following visibility after a workflow load/paste, when
         // the node's graph may have changed (e.g. restored inside a subgraph).
         if (followGraph) {
-            const visible = app.canvas?.graph === node.graph;
-            panel.style.display = visible ? "flex" : "none";
+            win.setVisible(app.canvas?.graph === node.graph);
         }
+    });
+
+    // Resync on (re)insertion: covers workflow load/paste and graph switches
+    // where `onDrawForeground` may not have fired yet.
+    chainCallback(node, "onAdded", function () {
+        win.refresh();
     });
 
     chainCallback(node, "onRemoved", function () {

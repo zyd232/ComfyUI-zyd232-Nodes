@@ -1,7 +1,7 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { createFullWidthButton, createMultiButtonRow } from "./button_utils.js";
-import { setupStreamingPanel } from "./streaming_text.js";
+import { setupStreamingPanel, resyncLockFromProperties, flushLockToWidgets } from "./streaming_text.js";
 import { loadTranslations, $tSync } from "./i18n.js";
 import { loadConfig, fetchModels, setDropdownFetching as setDropdownFetchingShared, setDropdownFailed as setDropdownFailedShared } from "./llm_model_utils.js";
 
@@ -148,6 +148,12 @@ app.registerExtension({
                 for (const b of buttons) {
                     if (b) b.serialize = false;
                 }
+                // Keep the lock transport widgets in sync with the workflow's
+                // own lock record (node.properties.zyd232Lock) right before
+                // serializing, so the saved `widgets_values` can never disagree
+                // with it — even if ComfyUI restored those widgets positionally
+                // into the wrong slots earlier in the session.
+                flushLockToWidgets(node);
                 let result;
                 try {
                     result = origSerialize ? origSerialize(...args) : undefined;
@@ -207,24 +213,35 @@ app.registerExtension({
                         }
                     }
                 }
+                // Re-apply the locked panel state AFTER the by-name widget restore
+                // above: streaming_text.js runs its own onConfigure earlier (when
+                // the widget values may not be restored yet), so this second,
+                // idempotent pass is what makes the panel show the locked text
+                // immediately after a workflow is loaded — and what migrates
+                // legacy workflows (lock stored only in widgets_values).
+                resyncLockFromProperties(node);
+
                 // Re-localize the Reasoning Effort Select placeholder after values
                 // are restored (a workflow may have saved the English placeholder).
                 localizeReasoningEffortSelect();
                 return r;
             };
 
-            // Hide the locked-result persistence widgets. These are declared in
-            // the backend schema (use_locked, locked_text, locked_reasoning) and
-            // are serialized into the workflow JSON and passed to execute(), but
-            // they must not be visible in the node UI.
+            // Cosmetic only: keep the three lock TRANSPORT widgets out of sight.
+            //
+            // The backend schema already declares them with advanced=True, which is
+            // ComfyUI's own mechanism for hiding inputs from the node UI. This
+            // draw/computeSize override is a pure fallback for frontends that do
+            // not honour `advanced` (legacy canvas renderer): it makes them occupy
+            // zero height. It does NOT carry any data path — the authoritative
+            // locked result lives in node.properties.zyd232Lock (see
+            // streaming_text.js), so even if this override stops working the only
+            // consequence is three extra visible fields.
             //
             // Simply setting w.type = "hidden" does NOT work here: ComfyUI decides
             // whether to render a widget when it is created (addWidget), so by the
             // time onNodeCreated runs the widgets are already in node.widgets and
-            // already rendered. Instead we override their draw/computeSize so they
-            // occupy zero height and render nothing, while keeping them in the
-            // node.widgets array so their values are still serialized into the
-            // workflow JSON and passed to execute().
+            // already rendered.
             for (const hiddenName of ["use_locked", "locked_text", "locked_reasoning"]) {
                 const w = node.widgets.find(w => w.name === hiddenName);
                 if (w) {
