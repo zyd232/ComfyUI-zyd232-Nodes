@@ -86,6 +86,20 @@ def _resolve_unload_endpoint(ctx, default_endpoint):
     return ctx.unload_endpoint
 
 
+def _strip_v1_suffix(base_url: str) -> str:
+    """把 base_url 规范化到服务器根（剥掉末尾 /v1）。
+
+    llama.cpp router 与 NInfer 的卸载/停止路由都是裸 /models/unload（无 /v1 前缀，
+    也没有 /v1/models/unload 路由）；chat 走 /v1/chat/completions（chat_endpoint 会
+    补 /v1）。base_url 带 /v1（OpenAI 习惯写法）时这里剥掉，与 chat_endpoint 对称防御，
+    避免 unload 打到 /v1/models/unload 静默 404。
+    """
+    base = (base_url or "").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-len("/v1")].rstrip("/")
+    return base
+
+
 # ======================= 抽象基类 =======================
 
 class ServerAdapter:
@@ -182,12 +196,21 @@ class vLLMAdapter(ServerAdapter):
         return payload
 
     def build_unload(self, ctx):
-        endpoint = _resolve_unload_endpoint(ctx, "/v1/models/unload")
-        return [UnloadRequest(
-            url=f"{ctx.base_url}/{endpoint.lstrip('/')}",
-            method="DELETE",
-            payload={"action": "unload", "model": ctx.model, "keep_alive": 0},
-        )]
+        endpoint = _resolve_unload_endpoint(ctx, "/sleep")
+        # vLLM 显存释放走 sleep mode（serve/dev/sleep/api_router.py 核实）：
+        #   POST /sleep?level=1 —— level 是 QUERY 参数（0-2，默认1），非 JSON body；
+        #   需 VLLM_SERVER_DEV_MODE=1 开 dev 端点 + 模型 --enable-sleep-mode。
+        #   权重卸载到 CPU、丢 KV cache，释放 ~90% 显存；POST /wake_up 恢复。
+        #   sleep 后模型仍在 /v1/models 列表里（wait_for_unload 轮询会超时，无害）。
+        # 旧默认 /v1/models/unload + keep_alive 是猜的（vLLM 无此路由；keep_alive 是 Ollama 字段）。
+        # base_url 带 /v1 时剥掉（sleep 端点是 root 级），与 chat_endpoint 对称防御。
+        base = _strip_v1_suffix(ctx.base_url)
+        path = endpoint.lstrip("/")
+        if path == "sleep":
+            url = f"{base}/sleep?level=1"
+        else:
+            url = f"{base}/{path}"
+        return [UnloadRequest(url=url, method="POST", payload={})]
 
     def build_stop_commands(self, ctx):
         # 关连接即停，无需额外命令
@@ -231,18 +254,23 @@ class LlamaCppAdapter(ServerAdapter):
         endpoint = _resolve_unload_endpoint(ctx, "/models/unload")
         # llama.cpp 一次只加载一个模型，/models/unload 卸载当前加载的模型；
         # "卸载所有" 退化为卸载当前模型（即 ctx.model）。
+        # base_url 带 /v1 时剥掉（裸路由），与 chat_endpoint 对称防御。
+        base = _strip_v1_suffix(ctx.base_url)
         return [UnloadRequest(
-            url=f"{ctx.base_url}/{endpoint.lstrip('/')}",
+            url=f"{base}/{endpoint.lstrip('/')}",
             method="POST",
             payload={"model": ctx.model},
         )]
 
     def build_stop_commands(self, ctx):
-        # llama.cpp 不自动停止，需显式命令（多个候选）
+        # llama.cpp 不自动停止，需显式命令。
+        # base_url 带 /v1 时剥掉（裸路由），与 chat_endpoint 对称防御。
+        # 候选清理（源码 server.cpp / server-context.h 核实）：
+        #   /v1/models/unload —— router 只注册裸 /models/unload，无 /v1 变体 → 404 死路由
+        #   /slots/0?action=release —— post_slots 只处理 save/restore/erase，"release" → 400 死候选
+        base = _strip_v1_suffix(ctx.base_url)
         return [
-            UnloadRequest(url=f"{ctx.base_url}/models/unload", method="POST", payload={"model": ctx.model}),
-            UnloadRequest(url=f"{ctx.base_url}/v1/models/unload", method="POST", payload={"model": ctx.model}),
-            UnloadRequest(url=f"{ctx.base_url}/slots/0?action=release", method="POST", payload={"model": ctx.model}),
+            UnloadRequest(url=f"{base}/models/unload", method="POST", payload={"model": ctx.model}),
         ]
 
     def parse_stream_chunk(self, data):
@@ -473,12 +501,14 @@ def unload_and_wait(adapter, base_url, model, headers, unload_endpoint,
     ))
     # auto 模式兜底：当 server_type=auto 且探测失败（回退到 OpenAI，无卸载请求）
     # 时，尝试向所有可能的 unload 端点发送信号，确保卸载/停止信号能送达
-    # （无害的 404 会被服务器忽略）。
+    # （无害的 404 会被服务器忽略）。候选：llama.cpp /models/unload、
+    # vLLM /sleep（query level=1，dev-mode 门控）、Ollama /api/generate。
     if server_type == "auto" and not unload_reqs:
+        base = _strip_v1_suffix(base_url)
         unload_reqs = [
-            UnloadRequest(url=f"{base_url}/models/unload", method="POST", payload={"model": model}),
-            UnloadRequest(url=f"{base_url}/v1/models/unload", method="DELETE", payload={"action": "unload", "model": model, "keep_alive": 0}),
-            UnloadRequest(url=f"{base_url}/api/generate", method="POST", payload={"model": model, "keep_alive": 0}),
+            UnloadRequest(url=f"{base}/models/unload", method="POST", payload={"model": model}),
+            UnloadRequest(url=f"{base}/sleep?level=1", method="POST", payload={}),
+            UnloadRequest(url=f"{base}/api/generate", method="POST", payload={"model": model, "keep_alive": 0}),
         ]
     for req in unload_reqs:
         print(f"[zyd232 LLM] Sending unload request to: {req.url} (method={req.method})")
