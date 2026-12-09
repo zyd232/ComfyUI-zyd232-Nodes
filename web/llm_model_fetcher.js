@@ -448,6 +448,7 @@ app.registerExtension({
             const BTN_REFRESH_CONFIG = $tSync("button.refreshConfig");
             const BTN_REFRESH_MODEL = $tSync("button.refreshModel");
             const BTN_STOP = $tSync("button.stopGeneration");
+            const BTN_UNLOAD = $tSync("button.unload");
 
             // Move a widget (found by its name/label) to be right after another widget.
             // addWidget appends buttons to node.widgets, so we relocate the existing
@@ -511,6 +512,37 @@ app.registerExtension({
                 { name: "stop_generation" }
             );
 
+            // ============ Unload Button ============
+            // Manually sends an unload signal to the LLM server, driven by the
+            // currently selected config preset (base_url / api_key /
+            // server_type / unload_endpoint / unload_timeout / model are all
+            // read server-side from the preset). The node's own model widget
+            // value takes precedence over the preset's stored model, mirroring
+            // the LLM Unload node's resolution order.
+            const unloadBtn = createFullWidthButton(
+                node,
+                BTN_UNLOAD,
+                async () => {
+                    try {
+                        const configName = configSelectWidget ? configSelectWidget.value : CONFIG_DEFAULT;
+                        const modelName = modelWidget ? modelWidget.value : "";
+                        const res = await api.fetchApi("/zyd232/unload", {
+                            method: "POST",
+                            body: JSON.stringify({ config_name: configName, model: modelName }),
+                        });
+                        const data = await res.json();
+                        if (data && data.success) {
+                            console.log("[zyd232 LLM] Unload signal sent:", data.message || "");
+                        } else {
+                            console.warn("[zyd232 LLM] Unload failed:", data?.error || "Unknown error");
+                        }
+                    } catch (e) {
+                        console.error("[zyd232 LLM] Error sending unload signal:", e);
+                    }
+                },
+                { name: "unload" }
+            );
+
             // Keep references to every button widget so the node.serialize
             // override can force serialize === false during serialization, keeping
             // them out of widgets_values even after ComfyUI recreates them on load.
@@ -519,6 +551,7 @@ app.registerExtension({
                 refreshConfigBtn,
                 refreshModelBtn,
                 stopBtn,
+                unloadBtn,
             ].filter(Boolean);
 
             // ---- Relocate the appended buttons to their intended positions ----
@@ -530,6 +563,8 @@ app.registerExtension({
             moveWidgetAfter(BTN_REFRESH_MODEL, "model_NoVision");
             // Stop right after Refresh Model
             moveWidgetAfter(BTN_STOP, BTN_REFRESH_MODEL);
+            // Unload right after Stop Generation
+            moveWidgetAfter(BTN_UNLOAD, BTN_STOP);
 
             // ============ Wiring ============
 

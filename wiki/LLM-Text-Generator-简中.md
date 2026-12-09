@@ -214,9 +214,9 @@
 | **auto_lock** | 自动锁定结果 | 生成成功完成后自动锁定结果 | 希望无需手动点击 🔒 即可持久化输出 |
 | **clean_comfy_vram_before_gen** | 生成前清理显存 | 发送 LLM 请求前释放 ComfyUI GPU 内存 | 显存有限 |
 | **unload_after_gen** | 生成后卸载模型 | 生成后向服务器发送卸载命令 | 使用 vLLM、Ollama、LocalAI 等 |
-| **unload_endpoint** | 卸载端点 | 通用卸载请求使用的 API 端点路径 | 自定义服务器卸载路径 |
-| **llama_cpp_unload** | llama.cpp 卸载 | 通过 llama.cpp 专用端点卸载 | 使用 llama.cpp 服务器 |
-| **llama_endpoint** | llama.cpp 端点 | llama.cpp 卸载 API 端点路径 | 使用 llama.cpp 服务器 |
+| **server_type** | 服务器类型 | LLM 服务器类型：`auto`（自动探测）、`openai`、`vllm`、`llama.cpp`、`ollama`。决定 payload、推理强度与卸载信号的构建方式 | `auto` 探测误判你的服务器时 |
+| **unload_endpoint** | 卸载端点 | 卸载信号的 API 端点路径。`auto` 使用所选服务器类型的端点预设；自定义值原样使用 | 自定义服务器卸载路径 |
+| **unload_timeout** | 卸载超时 | 等待服务端完成卸载的最大秒数（`0`–`60`，默认 `1`；`0` = 不等待） | 生成后卸载或使用卸载按钮时 |
 | **context_length** | 上下文长度 | 上下文窗口大小（`num_ctx` / `n_ctx`）；`-1`/`0` 使用服务器默认值 | 控制内存占用 / 上下文大小 |
 | **frame_step** | 抽帧间隔 | 每个参考视频的抽帧间隔；每 `frame_step` 个源帧取 1 帧（`n = ceil(total / frame_step)`），受 `max_video_frames` 上限约束 | 使用视频输入 |
 | **max_video_frames** | 最大视频帧数 | 每个视频发送的最大帧数（避免超出上下文长度）；`-1`/`0` 表示不设置上限，发送所有采样帧 | 使用视频输入 |
@@ -231,6 +231,25 @@
 ## 停止生成
 
 点击 **⏹ Stop Generation** 按钮可中断当前运行的请求。节点使用流式（SSE）生成；点击 Stop 会关闭活动连接，使服务器停止生成，节点返回目前已累积的文本。
+
+视服务器而定，仅关闭连接可能不够：
+
+- **llama.cpp** 不会因连接关闭而停止——Stop 会额外发送其显式 unload/exit 命令，真正中止 prompt 处理。
+- **Ollama / vLLM / OpenAI 兼容** 服务器在流式连接关闭时即停止。
+
+Stop 还会**中断正在运行的工作流**，避免下游节点拿着不完整的文本继续执行。被停止（不完整）的生成不会被缓存、也不会自动锁定——下次执行时节点会重新调用 LLM。
+
+---
+
+## 手动卸载模型
+
+点击 **📤 Unload Model** 按钮（位于「停止生成」正下方）可随时手动向 LLM 服务器发送卸载信号——例如在中断生成后立即释放显存，而无需启用 `unload_after_gen`。
+
+- 所有参数（`base_url`、`api_key`、`server_type`、`unload_endpoint`、`unload_timeout`、模型）均从当前选中的**配置预设**读取，信号始终与预设的服务器设置一致。
+- 节点自身的 **model** 字段优先于预设中存储的模型；两者均为空时请求会被拒绝，错误会打印在 ComfyUI 控制台中。
+- 与 [LLM Unload](LLM-Unload-简中) 节点复用同一套混合策略：同步发送 + 轮询确认模型已释放，`auto` 模式下带多端点兜底。
+
+> 卸载在后台线程执行，不会阻塞工作流；控制台出现 `[zyd232 LLM] Manual unload signal sent ...` 即表示信号已发出。
 
 ---
 

@@ -7,6 +7,7 @@
         "button.refreshConfig": "🔄 刷新配置列表",
         "button.refreshModel": "🔄 刷新模型列表",
         "button.stopGeneration": "⏹ 停止生成",
+        "button.unload": "📤 卸载模型",
         "panel.title": "流式文本",
         "status.idle": "○ 空闲",
         "status.streaming": "● 生成中...",

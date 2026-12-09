@@ -420,6 +420,87 @@ async def load_config_endpoint(request):
         return web.json_response({"success": False, "error": str(e)})
 
 
+@PromptServer.instance.routes.post("/zyd232/unload")
+async def unload_endpoint(request):
+    """Manually send an unload signal, driven by a config preset.
+
+    Used by the "Unload" button on the LLM Text Generator node (placed right
+    below Stop Generation). All unload parameters come from the selected
+    config preset; the model can be overridden by the node's own model
+    field. Delegates to the shared ``unload_and_wait`` hybrid strategy
+    (synchronous send + poll to confirm release), keeping the behaviour
+    identical to the LLM Unload node and to the generator's
+    unload-after-generation path.
+
+    Runs in a worker thread because the auto-mode detection probe, the
+    synchronous unload request and the confirmation poll can all take
+    several seconds; blocking the aiohttp event loop would stall the UI.
+    """
+    try:
+        body = await request.json()
+        config_name = (body.get("config_name") or "Default").strip()
+        request_model = (body.get("model") or "").strip()
+
+        safe_name = sanitize_config_name(config_name)
+        cfg = load_config_file(safe_name) or {}
+
+        base_url = (cfg.get("base_url") or "").strip().rstrip("/")
+        if not base_url:
+            return web.json_response({
+                "success": False,
+                "error": f"Preset '{safe_name}' is missing base_url.",
+            })
+
+        # 优先级：按钮请求携带的 model > config preset 中的 model。
+        model = request_model
+        if not model:
+            model = (cfg.get("model") or "").strip()
+        if not model:
+            return web.json_response({
+                "success": False,
+                "error": f"No model specified and preset '{safe_name}' has no model.",
+            })
+
+        # --- api_key：遮蔽占位符 / ENV: 引用 / Default 预设回退 ---
+        api_key = (cfg.get("api_key") or "").strip()
+        if api_key == API_KEY_MASKED:
+            api_key = ""
+        if api_key.startswith("ENV:"):
+            api_key = os.environ.get(api_key.split("ENV:")[1].strip(), "")
+        if not api_key:
+            default_cfg = load_config_file("Default") or {}
+            api_key = (default_cfg.get("api_key") or "").strip()
+            if api_key == API_KEY_MASKED:
+                api_key = ""
+
+        server_type = cfg.get("server_type") or "auto"
+        if server_type not in ("auto", "openai", "vllm", "llama.cpp", "ollama"):
+            server_type = "auto"
+        unload_endpoint = (cfg.get("unload_endpoint") or "").strip()
+
+        # Unload Timeout 与生成节点行为一致：从 preset 读取，非法值回退默认。
+        _shared = _get_unload_timeout_shared()
+        unload_timeout = _shared.parse_unload_timeout(cfg.get("unload_timeout"))
+
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+        await asyncio.to_thread(
+            unload_and_wait,
+            get_adapter(server_type, base_url, api_key),
+            base_url, model, headers,
+            unload_endpoint, server_type,
+            unload_timeout,
+        )
+        print(f"[zyd232 LLM] Manual unload signal sent for model '{model}' "
+              f"(server_type={server_type}, preset='{safe_name}').")
+        return web.json_response({
+            "success": True,
+            "message": f"Unload signal sent for model '{model}'.",
+        })
+    except Exception as e:
+        return web.json_response({"success": False, "error": str(e)})
+
+
 # ======================= Streaming Event Helper =======================
 # The streaming-event push helper now lives in the shared
 # nodes/streaming_events.py module. It carries both node_id and prompt_id so the

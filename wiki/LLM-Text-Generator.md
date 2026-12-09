@@ -214,9 +214,9 @@ Enable **separate_thinking** to separate the model's reasoning chain from its fi
 | **auto_lock** | Automatically locks the result once a generation completes successfully | You want to persist output without clicking 🔒 manually |
 | **clean_comfy_vram_before_gen** | Frees ComfyUI GPU memory before sending the LLM request | Limited VRAM |
 | **unload_after_gen** | Sends an unload command to the server after generation | Using vLLM, Ollama, LocalAI, etc. |
-| **unload_endpoint** | API endpoint path used for the general unload request | Custom server unload path |
-| **llama_cpp_unload** | Unloads via llama.cpp-specific endpoint | Using a llama.cpp server |
-| **llama_endpoint** | llama.cpp unload API endpoint path | Using a llama.cpp server |
+| **server_type** | LLM server type: `auto` (probe-detects the server), `openai`, `vllm`, `llama.cpp`, `ollama`. Determines how the payload, reasoning effort and unload signals are built | When `auto` detection misidentifies your server |
+| **unload_endpoint** | API endpoint path for the unload signal. `auto` uses the endpoint preset for the selected Server Type; a custom value is used as-is | Custom server unload path |
+| **unload_timeout** | Max seconds to wait for the server to finish unloading before proceeding (`0`–`60`, default `1`; `0` = don't wait) | When unloading after generation or via the Unload button |
 | **context_length** | Context window size (`num_ctx` / `n_ctx`); `-1`/`0` uses server default | Control memory usage / context size |
 | **frame_step** | Frame sampling interval per reference video; keeps 1 frame out of every `frame_step` source frames (`n = ceil(total / frame_step)`), capped by `max_video_frames` | Using video inputs |
 | **max_video_frames** | Max frames sent per video (avoids exceeding context length); `-1`/`0` disables the cap and sends all sampled frames | Using video inputs |
@@ -231,6 +231,25 @@ Enable **separate_thinking** to separate the model's reasoning chain from its fi
 ## Stop Generation
 
 Click the **⏹ Stop Generation** button to interrupt the currently running request. The node uses streaming (SSE) generation; clicking Stop closes the active connection, which makes the server stop generating and the node return the text accumulated so far.
+
+Depending on your server, closing the connection alone may not be enough:
+
+- **llama.cpp** does not stop on connection close — Stop additionally sends its explicit unload/exit command so prompt processing actually halts.
+- **Ollama / vLLM / OpenAI-compatible** servers stop as soon as the streaming connection is closed.
+
+Stop also **interrupts the running workflow**, so downstream nodes do not execute with the partial text. A stopped (incomplete) generation is never cached or auto-locked — the node re-runs the LLM on the next execution.
+
+---
+
+## Manual Unload
+
+Click the **📤 Unload Model** button (right below Stop Generation) to manually send an unload signal to the LLM server at any time — for example, to free VRAM immediately after an interrupted generation, without enabling `unload_after_gen`.
+
+- All parameters (`base_url`, `api_key`, `server_type`, `unload_endpoint`, `unload_timeout`, model) are read from the currently selected **config preset**, so the signal always matches the preset's server settings.
+- The node's own **model** field takes precedence over the model stored in the preset. If both are empty, the request is refused and the error is printed in the ComfyUI console.
+- The same hybrid strategy as the [LLM Unload](LLM-Unload) node is used: a synchronous send plus polling to confirm the model was released, with the multi-endpoint fallback in `auto` mode.
+
+> The unload runs on a background thread and never blocks the workflow; check the console for `[zyd232 LLM] Manual unload signal sent ...` to confirm it went out.
 
 ---
 
