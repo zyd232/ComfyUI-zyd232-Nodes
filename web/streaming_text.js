@@ -763,6 +763,36 @@ function findNodeById(id) {
     return null;
 }
 
+// Stale-tab-key repair (see handleStreamEvent). When the frontend switches
+// workflow tabs through the retained-graph path, loadGraphData is never called
+// and the active-tab key recorded at queue time goes stale: the prompt's events
+// then resolve to "<staleTab>::<nodeId>" while the target node is registered
+// under its OWN tab key (recorded when its tab was opened). The exact lookup
+// misses and the adoption guard correctly refuses another tab's node — so the
+// stream would buffer forever.
+//
+// This resolves the target from the registered nodes themselves, keeping the
+// per-tab isolation guarantee:
+//   * exactly one registration carries this node id   -> it is the target;
+//   * several (same id in different workflow tabs)    -> deliver ONLY to the
+//     node sitting in the currently displayed graph, so a same-id node in
+//     another tab can never receive another tab's stream;
+//   * still ambiguous                                 -> null (buffer, as before).
+function findCandidateNode(nodeId) {
+    const id = String(nodeId);
+    const candidates = [];
+    for (const n of nodeById.values()) {
+        if (n && !n.__zyd232Removed && String(n.id) === id) candidates.push(n);
+    }
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+    // Same id in multiple tabs: only the node in the displayed graph is valid.
+    const active = app.canvas && app.canvas.graph;
+    const inActive = candidates.filter((n) => n.graph === active);
+    if (inActive.length === 1) return inActive[0];
+    return null;
+}
+
 // Fold buffered stream events into a pendingState snapshot (pure data reduction:
 // no DOM touches, no rendering).
 //
@@ -922,34 +952,40 @@ function handleStreamEvent(data) {
     const key = scopeKey(tabKey, data.node_id);
     let node = nodeById.get(key);
     if (!node) {
-        // The node is not registered under this (tab, id). If the event belongs to
-        // the currently active tab, the node may simply not be registered yet — try
-        // to find it in the loaded graph and register it on the fly so the streamed
-        // content is not dropped. If it belongs to a different tab, that tab's graph
-        // is not loaded (the current frontend keeps only the active tab's graph in
-        // memory), so no same-id node of another tab can be mistaken for the target;
-        // buffer the event instead.
-        if (tabKey === getCurrentTabKey()) {
-            node = findNodeById(data.node_id);
-            if (node) {
-                // Only adopt a found node when it is not already attributed to a
-                // different workflow tab (defensive: a stale instance from a
-                // previous graph load must never receive another tab's stream).
-                if (node.__zyd232Tab && node.__zyd232Tab !== tabKey) {
-                    node = null;
-                } else {
-                    if (!node.__zyd232Tab) node.__zyd232Tab = tabKey;
-                    nodeById.set(key, node);
-                    // A buffer may already exist for this (tab, id) — e.g. the
-                    // events arrived while the node was registered under a
-                    // different/older tab key. registerNode() only replays on
-                    // registration, so without consuming it here the buffer
-                    // would linger forever and could later be replayed onto a
-                    // different instance reusing the same key. Only do it once
-                    // the widgets are restored, because a replayed `done` event
-                    // consults the auto_lock widget.
-                    if (node.__zyd232Configured) replayPendingEvents(node);
-                }
+        // Stale-tab-key repair (see findCandidateNode): the tab key recorded at
+        // queue time can go stale when the frontend switches tabs through the
+        // retained-graph path, so the exact lookup above misses even though the
+        // target is still registered under its own tab key. Resolve from the
+        // registered nodes — only when unique, or only inside the displayed
+        // graph — so same-id nodes in other tabs never receive another tab's
+        // stream.
+        node = findCandidateNode(data.node_id);
+    }
+    if (!node && tabKey === getCurrentTabKey()) {
+        // Still not found: the node may simply not be registered yet. Try to
+        // find it in the loaded graph and register it on the fly so the streamed
+        // content is not dropped. (A same-id node of a different tab lives in an
+        // unloaded graph and cannot be mistaken for the target; the guard below
+        // enforces the tab attribution anyway.)
+        node = findNodeById(data.node_id);
+        if (node) {
+            // Only adopt a found node when it is not already attributed to a
+            // different workflow tab (defensive: a stale instance from a
+            // previous graph load must never receive another tab's stream).
+            if (node.__zyd232Tab && node.__zyd232Tab !== tabKey) {
+                node = null;
+            } else {
+                if (!node.__zyd232Tab) node.__zyd232Tab = tabKey;
+                nodeById.set(key, node);
+                // A buffer may already exist for this (tab, id) — e.g. the
+                // events arrived while the node was registered under a
+                // different/older tab key. registerNode() only replays on
+                // registration, so without consuming it here the buffer would
+                // linger forever and could later be replayed onto a different
+                // instance reusing the same key. Only do it once the widgets are
+                // restored, because a replayed `done` event consults the
+                // auto_lock widget.
+                if (node.__zyd232Configured) replayPendingEvents(node);
             }
         }
     }
