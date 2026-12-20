@@ -222,6 +222,32 @@ function installPositionSync() {
     });
 }
 
+// Floating windows are mounted inside #graph-canvas-container so they paint
+// above the canvas nodes (which are trapped in that container's isolated
+// stacking context). The container is, in turn, a z-auto sibling of the
+// frontend chrome, so z-auto chrome elements (side panels, minimap, bottom
+// panel, workflow tabs, side toolbar) would paint below the windows. Lift
+// them above with a minimal stylesheet. Elements that are already positioned
+// (e.g. the minimap) only need the z-index; the static ones need both.
+function installChromeLift() {
+    if (document.getElementById("zyd232-chrome-lift")) return;
+    const style = document.createElement("style");
+    style.id = "zyd232-chrome-lift";
+    style.textContent = [
+        ".comfyui-body #first-side-panel,",
+        ".comfyui-body #last-side-panel,",
+        ".comfyui-body #bottom-panel,",
+        ".comfyui-body .side-toolbar-container {",
+        "    position: relative;",
+        "    z-index: 1;",
+        "}",
+        ".comfyui-body .minimap-main-container {",
+        "    z-index: 1;",
+        "}",
+    ].join("\n");
+    document.head.appendChild(style);
+}
+
 // ============ Floating window controller ============
 
 /**
@@ -297,13 +323,13 @@ export function createFloatingWindow(node, options = {}) {
         border: "1px solid #3a3a3a",
         borderRadius: "6px",
         boxShadow: "0 0 10px rgba(0,0,0,0.6)",
-        // Keep the window above the canvas/nodes but below the frontend chrome
-        // (top menu bar z-1, right menu z-999, dialogs/context menus z-1700).
-        // Nodes live inside #graph-canvas-container (isolation: isolate), so
-        // their z-indexes never escape that container; a body-level fixed
-        // element with z-index 0 still paints above it (later in DOM order),
-        // while staying under the menu elements.
-        zIndex: "0",
+        // The window is mounted inside #graph-canvas-container (see attach
+        // below): nodes are trapped in that container's isolated stacking
+        // context, so a z-index above the node internals (max ~50) puts the
+        // window over the nodes, while the container itself stays a z-auto
+        // sibling of the frontend chrome. installChromeLift() lifts the
+        // z-auto chrome (side panels, minimap, bottom panel, ...) above it.
+        zIndex: "100",
         overflow: "hidden",
         // Layout containment keeps content changes inside this subtree, so
         // appending streamed text does not invalidate the layout of the whole
@@ -541,7 +567,13 @@ export function createFloatingWindow(node, options = {}) {
     panel.style.height = win._geom.h + "px";
 
     // ---- Attach & register ----
-    document.body.appendChild(panel);
+    // Mount inside the graph canvas container when available: the window then
+    // sits above the canvas nodes (same isolated stacking context, higher
+    // z-index) while the container itself stays below the frontend chrome.
+    // Fall back to document.body for frontends without that container.
+    const mount = document.getElementById("graph-canvas-container") || document.body;
+    mount.appendChild(panel);
+    installChromeLift();
     liveWindows.set(node, win);
     installPositionSync();
     applyWindowTransform(win);
