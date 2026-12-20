@@ -222,20 +222,26 @@ function installPositionSync() {
     });
 }
 
-// Floating windows are mounted inside #graph-canvas-container so they paint
-// above the canvas nodes (which are trapped in that container's isolated
-// stacking context). The container is position:relative with z-index auto,
-// which would still paint it above the static frontend chrome that precedes
-// it in DOM order (top-menu wrapper, workflow tabs, side panels, ...). Drop
-// the whole canvas layer to z-index -1: static and positive-z chrome all
-// paint above it, while nodes and the mounted windows keep their relative
-// order inside the container.
-function installChromeLift() {
-    if (document.getElementById("zyd232-chrome-lift")) return;
-    const style = document.createElement("style");
-    style.id = "zyd232-chrome-lift";
-    style.textContent = ".comfyui-body #graph-canvas-container { z-index: -1; }";
-    document.head.appendChild(style);
+// The frontend renders the canvas and its chrome as two sibling layers inside
+// #graph-canvas-container: the canvas layer (nodes, DOM widgets) and, after
+// it, an isolated overlay layer that holds the workflow tabs, menus, side
+// panels, minimap and bottom panel. Both layers are stacking contexts, so a
+// window appended to the container itself always paints over the whole chrome
+// regardless of chrome z-indexes. Mounting the window as a child of that
+// overlay layer with a negative z-index places it between the two: above the
+// canvas layer (which the overlay paints over) but beneath every chrome
+// element of the overlay. The layer is located structurally rather than by
+// its utility classes: it is the direct child of the container that owns the
+// chrome anchors.
+function findChromeLayer() {
+    const gcc = document.getElementById("graph-canvas-container");
+    if (!gcc) return null;
+    const anchors = '[data-testid="topbar-workflow-tabs"], .side-toolbar-container, .graph-canvas-panel';
+    for (const child of gcc.children) {
+        if (child.classList.contains("zyd232-float-window")) continue;
+        if (child.querySelector(anchors)) return child;
+    }
+    return null;
 }
 
 // ============ Floating window controller ============
@@ -272,6 +278,7 @@ export function createFloatingWindow(node, options = {}) {
     const minWidth = options.minWidth || DEFAULT_MIN_WIDTH;
     const minHeight = options.minHeight || DEFAULT_MIN_HEIGHT;
     const followGraph = !!options.followGraph;
+    const chromeLayer = findChromeLayer();
 
     // ---- Geometry (persisted in node.properties) ----
     function readGeom() {
@@ -313,13 +320,14 @@ export function createFloatingWindow(node, options = {}) {
         border: "1px solid #3a3a3a",
         borderRadius: "6px",
         boxShadow: "0 0 10px rgba(0,0,0,0.6)",
-        // The window is mounted inside #graph-canvas-container (see attach
-        // below): nodes are trapped in that container's isolated stacking
-        // context, so a z-index above the node internals (max ~50) puts the
-        // window over the nodes, while the container itself stays a z-auto
-        // sibling of the frontend chrome. installChromeLift() lifts the
-        // z-auto chrome (side panels, minimap, bottom panel, ...) above it.
-        zIndex: "100",
+        // Mounted inside the chrome overlay layer (see findChromeLayer): the
+        // negative z-index keeps the window above the canvas nodes but below
+        // the overlay's chrome elements. Without that layer (older/unknown
+        // frontends), fall back to a plain top-level overlay.
+        zIndex: chromeLayer ? "-1" : "100",
+        // The chrome layer sets pointer-events:none; the window itself must
+        // stay interactive.
+        pointerEvents: "auto",
         overflow: "hidden",
         // Layout containment keeps content changes inside this subtree, so
         // appending streamed text does not invalidate the layout of the whole
@@ -557,13 +565,10 @@ export function createFloatingWindow(node, options = {}) {
     panel.style.height = win._geom.h + "px";
 
     // ---- Attach & register ----
-    // Mount inside the graph canvas container when available: the window then
-    // sits above the canvas nodes (same isolated stacking context, higher
-    // z-index) while the container itself stays below the frontend chrome.
-    // Fall back to document.body for frontends without that container.
-    const mount = document.getElementById("graph-canvas-container") || document.body;
+    // Mount into the frontend's chrome overlay layer so the window slots in
+    // between the canvas nodes and the chrome; see findChromeLayer above.
+    const mount = chromeLayer || document.body;
     mount.appendChild(panel);
-    installChromeLift();
     liveWindows.set(node, win);
     installPositionSync();
     applyWindowTransform(win);
