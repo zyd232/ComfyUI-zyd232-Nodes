@@ -297,7 +297,13 @@ export function createFloatingWindow(node, options = {}) {
         border: "1px solid #3a3a3a",
         borderRadius: "6px",
         boxShadow: "0 0 10px rgba(0,0,0,0.6)",
-        zIndex: "100",
+        // Keep the window above the canvas/nodes but below the frontend chrome
+        // (top menu bar z-1, right menu z-999, dialogs/context menus z-1700).
+        // Nodes live inside #graph-canvas-container (isolation: isolate), so
+        // their z-indexes never escape that container; a body-level fixed
+        // element with z-index 0 still paints above it (later in DOM order),
+        // while staying under the menu elements.
+        zIndex: "0",
         overflow: "hidden",
         // Layout containment keeps content changes inside this subtree, so
         // appending streamed text does not invalidate the layout of the whole
