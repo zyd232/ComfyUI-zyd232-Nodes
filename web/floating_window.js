@@ -224,27 +224,17 @@ function installPositionSync() {
 
 // Floating windows are mounted inside #graph-canvas-container so they paint
 // above the canvas nodes (which are trapped in that container's isolated
-// stacking context). The container is, in turn, a z-auto sibling of the
-// frontend chrome, so z-auto chrome elements (side panels, minimap, bottom
-// panel, workflow tabs, side toolbar) would paint below the windows. Lift
-// them above with a minimal stylesheet. Elements that are already positioned
-// (e.g. the minimap) only need the z-index; the static ones need both.
+// stacking context). The container is position:relative with z-index auto,
+// which would still paint it above the static frontend chrome that precedes
+// it in DOM order (top-menu wrapper, workflow tabs, side panels, ...). Drop
+// the whole canvas layer to z-index -1: static and positive-z chrome all
+// paint above it, while nodes and the mounted windows keep their relative
+// order inside the container.
 function installChromeLift() {
     if (document.getElementById("zyd232-chrome-lift")) return;
     const style = document.createElement("style");
     style.id = "zyd232-chrome-lift";
-    style.textContent = [
-        ".comfyui-body #first-side-panel,",
-        ".comfyui-body #last-side-panel,",
-        ".comfyui-body #bottom-panel,",
-        ".comfyui-body .side-toolbar-container {",
-        "    position: relative;",
-        "    z-index: 1;",
-        "}",
-        ".comfyui-body .minimap-main-container {",
-        "    z-index: 1;",
-        "}",
-    ].join("\n");
+    style.textContent = ".comfyui-body #graph-canvas-container { z-index: -1; }";
     document.head.appendChild(style);
 }
 
